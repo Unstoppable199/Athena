@@ -289,6 +289,107 @@
      there regardless. */
   #history-panel[hidden] { display: none; }
 
+  /* ------------------------ RESOURCE LIMITS ------------------------
+     Same drop-down as the history panel, narrower, with a form in it. */
+
+  #limits-panel {
+    position: absolute;
+    right: 48px;
+    top: calc(100% + 8px);
+    width: 520px;        /* SIZE: width of the limits panel */
+    max-width: calc(100vw - 32px);
+    max-height: 82vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--panel-raised);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5);
+    z-index: 20;
+    overflow: hidden;
+    animation: drop 0.14s ease-out;
+  }
+
+  #limits-panel[hidden] { display: none; }
+
+  .limits-body {
+    overflow-y: auto;
+    padding: 14px 18px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    font-size: 15px;
+  }
+
+  .limits-hw, .limits-hint {
+    margin: 0;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .limits-notes {
+    margin: 0;
+    color: var(--danger);
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre-line;
+  }
+
+  .limits-notes[hidden] { display: none; }
+
+  .limits-section {
+    margin-top: 4px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .limit-row {
+    display: grid;
+    grid-template-columns: 170px 1fr 84px;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .limit-row label, .limit-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+  }
+
+  .limit-toggle { line-height: 1.4; }
+
+  .limit-row input[type="range"] { width: 100%; accent-color: var(--accent); }
+  .limit-row input[type="range"]:disabled { opacity: 0.35; }
+  .limit-row input[type="checkbox"], .limit-toggle input { accent-color: var(--accent); }
+
+  .limit-value {
+    text-align: right;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .limits-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 14px;
+  }
+
+  #limits-status { color: var(--muted); font-size: 13px; }
+
+  @media (max-width: 640px) {
+    #limits-panel { right: 16px; }
+    .limit-row { grid-template-columns: 1fr 72px; }
+    .limit-row label { grid-column: 1 / -1; }
+  }
+
   /* A short drop, so the panel reads as coming from the button rather
      than appearing from nowhere. */
   @keyframes drop {
@@ -1492,6 +1593,17 @@
       </svg>
       <span>History</span>
     </button>
+    <button class="text-btn" id="limits-toggle" type="button"
+            title="Cap how much GPU, CPU and RAM Athena may use">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M4 7h10M18 7h2M4 17h4M12 17h8" fill="none" stroke="currentColor"
+              stroke-width="2" stroke-linecap="round"/>
+        <circle cx="16" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/>
+        <circle cx="10" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/>
+      </svg>
+      <span>Limits</span>
+    </button>
+
     <button class="icon-btn" id="sound-toggle" type="button"
             aria-label="Toggle the completion sound"
             title="Toggle the completion sound">&#9834;</button>
@@ -1507,6 +1619,71 @@
               aria-label="Close conversation history" title="Close">&times;</button>
     </div>
     <div id="history-list"></div>
+  </div>
+
+  <!-- Resource caps. Each number has its own "cap" checkbox: unticked
+       means no limit, which is different from the slider's lowest
+       value and has to be expressible. -->
+  <div id="limits-panel" role="dialog" aria-label="Resource limits" hidden>
+    <div class="history-head">
+      <span>Resource limits</span>
+      <button class="icon-btn" id="limits-close" type="button"
+              aria-label="Close resource limits" title="Close">&times;</button>
+    </div>
+    <div class="limits-body">
+      <p class="limits-hw" id="limits-hw">Reading this machine...</p>
+
+      <div class="limit-row" data-limit="vram_gb" data-unit="GB" data-min="1" data-step="0.5">
+        <label><input type="checkbox" class="limit-on"> GPU memory</label>
+        <input type="range" class="limit-range" aria-label="GPU memory cap">
+        <span class="limit-value"></span>
+      </div>
+      <div class="limit-row" data-limit="cpu_threads" data-unit="threads" data-min="1" data-step="1">
+        <label><input type="checkbox" class="limit-on"> CPU threads</label>
+        <input type="range" class="limit-range" aria-label="CPU thread cap">
+        <span class="limit-value"></span>
+      </div>
+      <div class="limit-row" data-limit="cpu_cores" data-unit="cores" data-min="1" data-step="1">
+        <label><input type="checkbox" class="limit-on"> CPU cores</label>
+        <input type="range" class="limit-range" aria-label="CPU cores to use">
+        <span class="limit-value"></span>
+      </div>
+      <div class="limit-row" data-limit="ram_gb" data-unit="GB" data-min="2" data-step="0.5">
+        <label><input type="checkbox" class="limit-on"> RAM (Deep writer)</label>
+        <input type="range" class="limit-range" aria-label="RAM cap">
+        <span class="limit-value"></span>
+      </div>
+
+      <label class="limit-toggle">
+        <input type="checkbox" id="limit-low-priority">
+        Run at low priority, so the rest of the PC stays responsive
+      </label>
+
+      <div class="limits-section">How the work is split</div>
+      <p class="limits-hint">
+        While Deep mode's writer is writing, the GPU and CPU each compute
+        with the weights in their own memory: attention on the GPU from
+        VRAM, experts on the CPU from RAM. Only the small results between
+        layers move.
+      </p>
+      <label class="limit-toggle">
+        <input type="checkbox" id="limit-stream-prefill">
+        Stream expert weights to the GPU while reading the prompt
+        (faster for long evidence; writing stays split)
+      </label>
+
+      <p class="limits-hint">
+        Caps apply the next time a model loads. The RAM cap applies to Deep
+        mode's writer, straight away if it is running; Ollama models always
+        need their full size in RAM and VRAM. Lower caps mean slower answers.
+      </p>
+      <p class="limits-notes" id="limits-notes" hidden></p>
+
+      <div class="limits-actions">
+        <span id="limits-status" role="status"></span>
+        <button class="text-btn" id="limits-save" type="button">Save</button>
+      </div>
+    </div>
   </div>
 </header>
 

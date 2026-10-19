@@ -30,6 +30,7 @@ from config import (
 )
 from models.base import BaseModel
 from models.ollama_model import USAGE
+from services import resource_limits
 
 
 # Loading only copies the attention and shared weights to the GPU; the
@@ -62,14 +63,26 @@ class LlamaCppModel(BaseModel):
         self.base_url = f"http://127.0.0.1:{port}"
         self._process = None
         self._log = None
+        # What the resource limiter could not apply on the last start,
+        # shown in the limits panel.
+        self.limit_notes = []
 
     # ------------------------------------------------------------
     # Server lifecycle
     # ------------------------------------------------------------
 
-    def _command(self) -> list:
+    def _command(self, limits=None) -> list:
         # posix=False keeps Windows backslashes intact.
         extra = shlex.split(self.extra_args, posix=False) if self.extra_args else []
+
+        limit_args, self.limit_notes = resource_limits.llama_server_args(
+            limits if limits is not None else resource_limits.load(),
+            base_args=self.extra_args,
+            supported=resource_limits.supported_flags(self.exe),
+        )
+
+        for note in self.limit_notes:
+            print(f"[LIMITS] {note}")
 
         return [
             self.exe,
@@ -78,7 +91,21 @@ class LlamaCppModel(BaseModel):
             "--host", "127.0.0.1",
             "--port", str(self.port),
             *extra,
+            # Last, so the user's caps win over the base arguments.
+            *limit_args,
         ]
+
+    def apply_ram_cap(self, ram_gb):
+        """Cap the running server's RAM now, without a restart."""
+
+        if not self.running:
+            return
+
+        ok, message = resource_limits.apply_ram_cap(self._process.pid, ram_gb)
+        print(f"[LIMITS] {message}")
+
+        if not ok:
+            self.limit_notes.append(message)
 
     @property
     def running(self) -> bool:
@@ -101,13 +128,19 @@ class LlamaCppModel(BaseModel):
         self._log = open(WORKSPACE_DIR / "llama-server.log", "ab")
 
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        limits = resource_limits.load()
 
         self._process = subprocess.Popen(
-            self._command(),
+            self._command(limits),
             stdout=self._log,
             stderr=subprocess.STDOUT,
             creationflags=flags,
         )
+
+        # Applied before the model is mapped, so the cap holds from the
+        # first page the server touches.
+        if limits.get("ram_gb"):
+            self.apply_ram_cap(limits["ram_gb"])
 
         started = time.perf_counter()
 

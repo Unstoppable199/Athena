@@ -26,6 +26,7 @@ from core.agent import (
     resolve_mode,
 )
 from models.ollama_model import USAGE
+from services import resource_limits
 
 # Normally main.py has already done this, but this module is also a
 # direct entry point (`uvicorn core.web_app:app`), where redirected
@@ -101,6 +102,16 @@ class ChatResponse(BaseModel):
 
 class ModeRequest(BaseModel):
     mode: str
+
+
+class LimitsRequest(BaseModel):
+    # None (or 0) means "no cap" for every number.
+    vram_gb: float | None = None
+    cpu_threads: int | None = None
+    cpu_cores: int | None = None
+    ram_gb: float | None = None
+    low_priority: bool = False
+    stream_prefill: bool = True
 
 
 # One reply at a time. FastAPI runs a plain `def` endpoint on a
@@ -299,6 +310,49 @@ def modes():
             for name, config in MODES.items()
         ],
     }
+
+
+def _limits_report() -> dict:
+    composer = getattr(agent, "composer_model", None)
+
+    return {
+        "ok": True,
+        "limits": resource_limits.load(),
+        "hardware": resource_limits.hardware(),
+        # Anything the last writer start could not apply - a flag this
+        # llama.cpp build lacks, or a RAM cap Windows refused.
+        "notes": list(getattr(composer, "limit_notes", []) or []),
+    }
+
+
+@app.get("/limits")
+def get_limits():
+    """The user's resource caps and what this machine has."""
+
+    return _limits_report()
+
+
+@app.post("/limits")
+def set_limits(request: LimitsRequest):
+    """Save new caps.
+
+    Not gated on the turn lock: nothing here touches the conversation.
+    The caps reach each engine the next time it loads a model; the RAM
+    cap is also applied at once to a writer that is running, which is
+    the case where the user most wants their memory back.
+    """
+
+    try:
+        limits = resource_limits.save(request.model_dump())
+    except ValueError as error:
+        return {"ok": False, "error": str(error)}
+
+    composer = getattr(agent, "composer_model", None)
+
+    if composer is not None and composer.running:
+        composer.apply_ram_cap(limits["ram_gb"])
+
+    return _limits_report()
 
 
 @app.post("/mode")

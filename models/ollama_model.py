@@ -8,6 +8,7 @@ import time
 from models.base import BaseModel
 import re
 from config import OLLAMA_TIMEOUT_SECONDS, RESPONSE_MAX_TOKENS
+from services import resource_limits
 
 
 # A local generation should never hold the entire interface forever.
@@ -169,6 +170,75 @@ def _warn_if_truncated(response, label):
         )
 
 
+# Layer count and size per model, for turning a VRAM cap into num_gpu.
+_LAYOUT = {}
+
+# Context, KV cache and compute buffers that sit on the GPU on top of
+# the weights. Measured loosely on this card at NUM_CTX; a cap that only
+# just fits the layers would spill the context instead.
+_GPU_OVERHEAD_GB = 1.5
+
+
+def _model_layout(model_name):
+    """(layers, size in GB) for an installed Ollama model, or None."""
+
+    if model_name in _LAYOUT:
+        return _LAYOUT[model_name]
+
+    layout = None
+
+    try:
+        info = _CLIENT.show(model_name).get("modelinfo") or {}
+        layers = next(
+            (int(v) for k, v in info.items() if k.endswith(".block_count")), None,
+        )
+        size = next(
+            (m.get("size") for m in _CLIENT.list().get("models") or []
+             if m.get("model") == model_name),
+            None,
+        )
+
+        if layers and size:
+            layout = (layers, size / 1024 ** 3)
+
+    except Exception as error:
+        print(f"[LIMITS] could not read the layout of {model_name}: {error}")
+
+    _LAYOUT[model_name] = layout
+    return layout
+
+
+def _limit_options(model_name) -> dict:
+    """Ollama options that honour the user's resource caps.
+
+    Empty when nothing is capped, so an uncapped Athena sends exactly
+    what it always did. Ollama cannot cap RAM; a model's weights live in
+    VRAM or RAM and the split is all num_gpu controls.
+    """
+
+    try:
+        limits = resource_limits.load()
+    except Exception:
+        return {}
+
+    options = {}
+
+    if limits.get("cpu_threads"):
+        options["num_thread"] = int(limits["cpu_threads"])
+
+    if limits.get("vram_gb"):
+        layout = _model_layout(model_name)
+
+        if layout:
+            layers, size_gb = layout
+            # The output layer counts as one more on top of the blocks.
+            per_layer = size_gb / (layers + 1)
+            room = max(limits["vram_gb"] - _GPU_OVERHEAD_GB, 0)
+            options["num_gpu"] = max(0, min(layers + 1, int(room / per_layer)))
+
+    return options
+
+
 class OllamaModel(BaseModel):
 
     def __init__(self, model_name, keep_alive=-1):
@@ -200,7 +270,7 @@ class OllamaModel(BaseModel):
 
         messages.append(user_message)
 
-        options = {"num_ctx": NUM_CTX}
+        options = {"num_ctx": NUM_CTX, **_limit_options(self.model_name)}
 
         # `is not None` rather than a plain truth test: -1 means "no
         # limit" and 0 means "generate nothing", and both are real
@@ -236,7 +306,7 @@ class OllamaModel(BaseModel):
         think=None,
     ):
 
-        options = {"num_ctx": NUM_CTX}
+        options = {"num_ctx": NUM_CTX, **_limit_options(self.model_name)}
 
         # `is not None` rather than a plain truth test: -1 means "no
         # limit" and 0 means "generate nothing", and both are real
@@ -298,7 +368,7 @@ class OllamaModel(BaseModel):
             model=self.model_name,
             messages=messages,
             tools=tools,
-            options={"num_ctx": NUM_CTX},
+            options={"num_ctx": NUM_CTX, **_limit_options(self.model_name)},
             keep_alive=self.keep_alive,
         )
 

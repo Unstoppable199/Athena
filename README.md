@@ -116,6 +116,40 @@ Setup:
 `tests/deep_benchmark.py` runs the same questions through Balanced and Deep
 and writes a comparison table to `workspace/deep_benchmark.md`.
 
+### Resource limits
+
+The **Limits** button in the header caps how much of the machine Athena's
+models may use. Caps are saved to `workspace/resource_limits.json` and apply
+the next time a model loads.
+
+| Cap | Deep writer (llama.cpp) | Ollama models |
+| --- | --- | --- |
+| GPU memory | `--fit` with a margin that leaves the rest of the free VRAM unused | `num_gpu`, the number of layers kept in VRAM |
+| CPU threads | `-t` / `-tb` | `num_thread` |
+| CPU cores | `-Cr` / `-Crb`, pinning to the first N logical cores | not supported |
+| RAM | a hard Windows working-set cap on the server process, applied straight away if it is running | not supported: weights need their full size in RAM and VRAM |
+| Low priority | `--prio -1` | not supported |
+
+How the writer divides work between the GPU and the CPU depends on the phase:
+
+- **Writing**, one token at a time: each processor computes with the weights
+  in its own memory. Attention and shared tensors run on the GPU from VRAM.
+  The experts run on the CPU from RAM, memory-mapped from the SSD. Only the
+  small activations between layers cross PCIe. For a single token, the CPU
+  reading its own RAM is faster than copying the same weights to the GPU.
+- **Reading the prompt and evidence**, thousands of tokens per batch: with
+  "Stream expert weights to the GPU while reading the prompt" on (the
+  default), llama.cpp streams CPU-side expert weights to the GPU and computes
+  them there. One copy then serves the whole batch. Turning it off adds
+  `--no-op-offload`, which keeps every weight on its own processor in both
+  phases.
+
+Ollama models always split by layer. Flags that the installed llama.cpp
+build does not support are skipped and listed in the panel.
+
+Lower caps make answers slower. In particular, a RAM cap forces more of the
+model to be re-read from the SSD.
+
 ## Requirements
 
 - Windows 10 or 11 (the primary tested platform)

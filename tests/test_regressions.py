@@ -4649,6 +4649,120 @@ check("llama.cpp stream is reassembled into the full reply",
 
 
 # ----------------------------------------------------------------
+# Resource limits
+# ----------------------------------------------------------------
+print("\n--- resource limits ---")
+
+import tempfile as _tempfile
+from pathlib import Path as _Path
+from services import resource_limits as _rl
+import models.ollama_model as _om
+
+_HW = {"cpu_threads": 8, "ram_gb": 16.0, "gpu": "Test GPU", "vram_gb": 8.0}
+
+_lim = _rl.validate({"vram_gb": 6, "cpu_threads": 8, "cpu_cores": 4, "ram_gb": 0}, _HW)
+check("limits clamp threads to the pinned cores and read 0 as no cap",
+      _lim["vram_gb"] == 6 and _lim["cpu_threads"] == 4
+      and _lim["cpu_cores"] == 4 and _lim["ram_gb"] is None, f"got: {_lim}")
+
+
+def _rejects(raw):
+    try:
+        _rl.validate(raw, _HW)
+    except ValueError:
+        return True
+    return False
+
+
+check("limits beyond the hardware, below the floor, or unknown are refused",
+      _rejects({"vram_gb": 12}) and _rejects({"ram_gb": 1})
+      and _rejects({"cpu_threads": 0.4 + 99}) and _rejects({"gpu_cores": 2}))
+
+_args, _notes = _rl.llama_server_args(
+    _rl.validate({"vram_gb": 4, "cpu_threads": 6, "cpu_cores": 6,
+                  "low_priority": True}, _HW),
+    base_args="-ot exps=CPU", hw=_HW, free_vram=7.5,
+)
+_joined = " ".join(_args)
+check("caps become llama-server flags",
+      "--fit on --fit-target 3584" in _joined and "-t 6 -tb 6" in _joined
+      and "-Cr 0-5" in _joined and "--prio -1" in _joined
+      and not _notes, f"got: {_args} {_notes}")
+
+check("old weight-shuttling settings are refused",
+      _rejects({"op_offload": True}) and _rejects({"gpu_expert_cache_mb": 512}))
+
+_args2, _notes2 = _rl.llama_server_args(
+    _rl.validate({"vram_gb": 4}, _HW),
+    base_args="-ngl 99", hw=_HW, free_vram=8.0,
+    supported={"--fit", "--fit-target"},
+)
+check("a pinned -ngl is reported, since --fit cannot lower it",
+      "--fit" in _args2 and any("-ngl" in n for n in _notes2),
+      f"got: {_args2} {_notes2}")
+
+_args3, _notes3 = _rl.llama_server_args(
+    _rl.validate({"stream_prefill": False, "low_priority": True}, _HW),
+    hw=_HW, free_vram=8.0, supported={"--no-op-offload"},
+)
+check("flags a llama.cpp build lacks are dropped with a note",
+      _args3 == ["--no-op-offload"]
+      and any("no --prio" in n for n in _notes3), f"got: {_args3} {_notes3}")
+
+# By default expert weights stream to the GPU while the prompt is read
+# (llama.cpp's op offload, its own default) and writing stays split, so
+# no flag is needed. Switched off, weights stay put in both phases.
+check("prompt streaming is the default and adds no flag",
+      _rl.llama_server_args(dict(_rl.DEFAULTS), hw=_HW, free_vram=8.0) == ([], []))
+check("with prompt streaming off, weights never leave their processor",
+      _rl.llama_server_args(_rl.validate({"stream_prefill": False}, _HW),
+                            hw=_HW, free_vram=8.0) == (["--no-op-offload"], []))
+
+_real_hw, _real_file, _real_current = _rl.hardware, _rl.LIMITS_FILE, _rl._current
+_limits_dir = _tempfile.mkdtemp()
+_rl.hardware = lambda: _HW
+_rl.LIMITS_FILE = _Path(_limits_dir) / "resource_limits.json"
+_rl._current = None
+
+try:
+    check("with nothing saved, no Ollama option changes",
+          _om._limit_options("probe-model") == {})
+
+    _rl.save({"vram_gb": 6, "cpu_threads": 4})
+    _rl._current = None
+    check("saved limits survive a reload",
+          _rl.load()["vram_gb"] == 6 and _rl.load()["cpu_threads"] == 4)
+
+    # 24 blocks + output layer over 12.5 GB = 0.5 GB/layer; 6 GB cap
+    # minus 1.5 GB of context overhead leaves room for 9 layers.
+    _om._LAYOUT["probe-model"] = (24, 12.5)
+    check("a VRAM cap becomes Ollama's layer count, threads its num_thread",
+          _om._limit_options("probe-model") == {"num_thread": 4, "num_gpu": 9},
+          f"got: {_om._limit_options('probe-model')}")
+
+    _limits_client = _TestClient(_webapp.app)
+    _bad = _limits_client.post("/limits", json={"vram_gb": 64}).json()
+    _good = _limits_client.post("/limits", json={"ram_gb": 8, "low_priority": True}).json()
+    check("limits endpoint refuses impossible caps and saves sensible ones",
+          _bad["ok"] is False and _good["ok"] is True
+          and _good["limits"]["ram_gb"] == 8 and _good["limits"]["low_priority"] is True
+          and _good["hardware"]["gpu"] == "Test GPU", f"got: {_bad} {_good}")
+    check("limits endpoint reports the current caps",
+          _limits_client.get("/limits").json()["limits"]["ram_gb"] == 8)
+
+    # A file saved by the earlier version with weight-shuttling keys.
+    _rl.LIMITS_FILE.write_text(_json.dumps({"ram_gb": 6, "op_offload": True}))
+    _rl._current = None
+    check("settings from an older version are ignored, not fatal",
+          _rl.load()["ram_gb"] == 6 and "op_offload" not in _rl.load())
+
+finally:
+    _om._LAYOUT.pop("probe-model", None)
+    _rl.hardware, _rl.LIMITS_FILE, _rl._current = _real_hw, _real_file, _real_current
+    _shutil.rmtree(_limits_dir, ignore_errors=True)
+
+
+# ----------------------------------------------------------------
 print("\n" + "=" * 55)
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

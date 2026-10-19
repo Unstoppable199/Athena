@@ -506,7 +506,11 @@
   function showHistory(open) {
     historyPanel.hidden = !open;
     historyToggle.classList.toggle("open", open);
-    if (open) loadHistory();
+    if (open) {
+      /* One drop-down at a time; they open in the same place. */
+      if (!limitsPanel.hidden) showLimits(false);
+      loadHistory();
+    }
   }
 
   historyToggle.addEventListener("click", () => showHistory(historyPanel.hidden));
@@ -526,6 +530,149 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !historyPanel.hidden) showHistory(false);
+  });
+
+  /* ---------------------------------------------------------------
+     Resource limits.
+
+     Each capped number is a slider plus a "cap" checkbox. The slider's
+     range comes from what the server detected on this machine, so the
+     largest value on offer is always something the hardware has.
+     Unticked sends null, which the server reads as "no limit".
+     --------------------------------------------------------------- */
+
+  const limitsPanel = document.getElementById("limits-panel");
+  const limitsToggle = document.getElementById("limits-toggle");
+  const limitsStatus = document.getElementById("limits-status");
+  const limitsNotes = document.getElementById("limits-notes");
+  const limitRows = Array.from(limitsPanel.querySelectorAll(".limit-row"));
+  const streamPrefillBox = document.getElementById("limit-stream-prefill");
+  const lowPriorityBox = document.getElementById("limit-low-priority");
+
+  /* The most each slider may reach, per limit, from the hardware. */
+  function limitCeilings(hw) {
+    return {
+      vram_gb: hw.vram_gb,
+      cpu_threads: hw.cpu_threads,
+      cpu_cores: hw.cpu_threads,
+      ram_gb: hw.ram_gb,
+    };
+  }
+
+  function syncLimitRow(row) {
+    const on = row.querySelector(".limit-on").checked;
+    const range = row.querySelector(".limit-range");
+    range.disabled = !on || !range.max;
+    row.querySelector(".limit-value").textContent = on && range.max
+      ? range.value + " " + row.dataset.unit
+      : (range.max ? "no cap" : "n/a");
+  }
+
+  function renderLimits(data) {
+    const hw = data.hardware || {};
+    const limits = data.limits || {};
+    const ceilings = limitCeilings(hw);
+
+    document.getElementById("limits-hw").textContent =
+      (hw.gpu ? hw.gpu + " (" + hw.vram_gb + " GB)" : "No NVIDIA GPU detected") +
+      " · " + hw.cpu_threads + " CPU threads" +
+      (hw.ram_gb ? " · " + hw.ram_gb + " GB RAM" : "");
+
+    for (const row of limitRows) {
+      const name = row.dataset.limit;
+      const range = row.querySelector(".limit-range");
+      const box = row.querySelector(".limit-on");
+      const ceiling = ceilings[name];
+
+      range.min = row.dataset.min;
+      range.step = row.dataset.step;
+      range.max = ceiling ? String(ceiling) : "";
+      box.disabled = !ceiling;
+
+      const value = limits[name];
+      box.checked = Boolean(value) && Boolean(ceiling);
+      range.value = value || ceiling || row.dataset.min;
+      syncLimitRow(row);
+    }
+
+    lowPriorityBox.checked = Boolean(limits.low_priority);
+    streamPrefillBox.checked = limits.stream_prefill !== false;
+
+    const notes = data.notes || [];
+    limitsNotes.hidden = notes.length === 0;
+    limitsNotes.textContent = notes.join("\n");
+  }
+
+  async function loadLimits() {
+    limitsStatus.textContent = "";
+    try {
+      const res = await fetch("/limits");
+      renderLimits(await res.json());
+    } catch (err) {
+      limitsStatus.textContent = "Couldn't reach Athena.";
+    }
+  }
+
+  async function saveLimits() {
+    const body = {
+      low_priority: lowPriorityBox.checked,
+      stream_prefill: streamPrefillBox.checked,
+    };
+
+    for (const row of limitRows) {
+      const on = row.querySelector(".limit-on").checked;
+      const value = Number(row.querySelector(".limit-range").value);
+      body[row.dataset.limit] = on ? value : null;
+    }
+
+    limitsStatus.textContent = "Saving...";
+
+    try {
+      const res = await fetch("/limits", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+
+      if (data.ok) {
+        renderLimits(data);
+        limitsStatus.textContent = "Saved. Applies when a model next loads.";
+      } else {
+        limitsStatus.textContent = data.error || "Those limits weren't accepted.";
+      }
+    } catch (err) {
+      limitsStatus.textContent = "Couldn't reach Athena.";
+    }
+  }
+
+  function showLimits(open) {
+    limitsPanel.hidden = !open;
+    limitsToggle.classList.toggle("open", open);
+    if (open) {
+      showHistory(false);
+      loadLimits();
+    }
+  }
+
+  for (const row of limitRows) {
+    row.querySelector(".limit-on").addEventListener("change", () => syncLimitRow(row));
+    row.querySelector(".limit-range").addEventListener("input", () => syncLimitRow(row));
+  }
+
+  limitsToggle.addEventListener("click", () => showLimits(limitsPanel.hidden));
+  document.getElementById("limits-close")
+    .addEventListener("click", () => showLimits(false));
+  document.getElementById("limits-save").addEventListener("click", saveLimits);
+
+  document.addEventListener("click", (e) => {
+    if (limitsPanel.hidden) return;
+    if (limitsPanel.contains(e.target) || limitsToggle.contains(e.target)) return;
+    showLimits(false);
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !limitsPanel.hidden) showLimits(false);
   });
 
   /* Called at the very end of this script, not here: it reaches the
