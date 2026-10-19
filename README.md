@@ -77,6 +77,45 @@ for the complete runtime flow.
 Only the models needed by the selected mode are kept resident. Model names can
 be overridden in `.env`.
 
+### Deep mode (experimental)
+
+Deep mode removes the hand-built router and planner. Instead it splits the
+work between two models of very different sizes:
+
+1. **A gatherer** (`gpt-oss:20b` in Ollama) is given Athena's capabilities as
+   native tools. It decides on its own whether the question needs your files,
+   the web or live data, and runs as many steps as it needs, or none.
+2. **A writer** (Qwen3-235B-A22B, a 235-billion-parameter mixture-of-experts
+   model) reads what was gathered and writes the answer. If something
+   essential is missing, it writes the gatherer an instruction describing
+   exactly what it needs. The gatherer goes back out and the writer tries
+   again, up to `ATHENA_DEEP_MORE_ROUNDS` times.
+
+The writer is far larger than the RAM in a typical PC. llama.cpp
+memory-maps the model, so expert weights are paged in from the SSD as each
+token needs them. Only one model is loaded at a time: the gatherer is
+unloaded before the writer's server starts, and the server stops once the
+answer is written. Every answer still goes through the same deterministic
+grounding checks as the other modes.
+
+**It is slow.** On 16 GB RAM, an 8 GB RTX 4060 and an NVMe SSD, expect roughly
+an hour or more per answer. The interface shows load, prefill and per-token
+progress, and Stop interrupts the writer mid-answer. Code generation and
+execution tools are not given to the gatherer, because generated code is not
+sandboxed.
+
+Setup:
+
+1. `ollama pull gpt-oss:20b`
+2. Download a Windows CUDA build of llama.cpp (`llama-server.exe`) from
+   [its releases](https://github.com/ggml-org/llama.cpp/releases).
+3. Download the Qwen3-235B-A22B `Q4_K_M` GGUF shards (about 142 GB) to an SSD.
+4. In `.env`, set `ATHENA_DEEP_SERVER_EXE` and `ATHENA_DEEP_MODEL_PATH` (the
+   first shard). Deep then appears in the mode picker.
+
+`tests/deep_benchmark.py` runs the same questions through Balanced and Deep
+and writes a comparison table to `workspace/deep_benchmark.md`.
+
 ## Requirements
 
 - Windows 10 or 11 (the primary tested platform)
@@ -147,6 +186,11 @@ Copy `.env.example` to `.env`. Available settings:
 | `ATHENA_EMBED_MODEL` | `nomic-embed-text` | Semantic-search embedding model |
 | `ATHENA_MAX_FILE_SIZE` | `10485760` | Maximum readable file size in bytes |
 | `TESSERACT_CMD` | auto-detected | Full OCR executable path |
+| `ATHENA_DEEP_MODEL_PATH` | unset | First GGUF shard of Deep mode's writer; Deep is hidden while unset |
+| `ATHENA_DEEP_SERVER_EXE` | `llama-server` | llama.cpp server executable |
+| `ATHENA_DEEP_GATHER_MODEL` | `gpt-oss:20b` | Deep mode's tool-calling gatherer |
+| `ATHENA_DEEP_SERVER_ARGS` | see `.env.example` | GPU offload, context and batch flags for llama.cpp |
+| `ATHENA_DEEP_MORE_ROUNDS` | `2` | Times the writer may send the gatherer back for more |
 
 Keep `ATHENA_HOST=127.0.0.1`. Athena has no authentication and is not designed
 to be exposed to a LAN or the public internet.

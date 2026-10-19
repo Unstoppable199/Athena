@@ -1215,8 +1215,12 @@ print("\n--- modes ---")
 from core.agent import MODES, DEFAULT_MODE, _mode_config, resolve_mode
 from core.router import looks_arithmetic
 
-check("three modes, in order",
-      list(MODES) == ["fast", "balanced", "max"], f"got: {list(MODES)}")
+# Deep mode is appended only where ATHENA_DEEP_MODEL_PATH is set, so
+# the list is the three standard modes, optionally followed by it.
+check("three modes, in order (plus Deep when configured)",
+      list(MODES) in (["fast", "balanced", "max"],
+                      ["fast", "balanced", "max", "deep"]),
+      f"got: {list(MODES)}")
 
 check("balanced is the default",
       DEFAULT_MODE == "balanced", f"got: {DEFAULT_MODE}")
@@ -4437,6 +4441,211 @@ check("pending lookup and profile facts survive a store round trip",
       and _state_back.user_profile == {"name": "Riya", "preferred_name": "RJ"})
 
 _shutil.rmtree(_audit_root, ignore_errors=True)
+
+
+# ----------------------------------------------------------------
+# Deep mode: gatherer tools, writer hand-back, stop, llama.cpp stream
+# ----------------------------------------------------------------
+print("\n--- deep mode ---")
+
+from core import deep_mode as _deep
+from core.agent import PROGRESS as _PROGRESS, Stopped as _Stopped, MODES as _MODES
+from models import llamacpp_model as _llama
+from models.llamacpp_model import LlamaCppModel, _ollama_shaped_usage
+
+_tools = {t["function"]["name"]: t["function"] for t in _deep.deep_tools()}
+
+check("deep tools have no dotted names",
+      all("." not in name for name in _tools), f"got: {sorted(_tools)}")
+check("deep tools leave out code execution and chat",
+      not {"code_run", "code_generate", "python_run", "chat"} & set(_tools),
+      f"got: {sorted(_tools)}")
+_fx = _tools["finance_exchange"]["parameters"]
+check("deep tool arguments keep their types and optionality",
+      _fx["properties"]["amount"]["type"] == "number"
+      and set(_fx["required"]) == {"base", "target"}
+      and _tools["web_search"]["parameters"]["properties"]["queries"]["type"] == "array",
+      f"got: {_fx}")
+
+
+class _FakeGatherer:
+    """Scripted tool-calling model: one list of calls per round."""
+
+    model_name = "fake-gatherer"
+
+    def __init__(self, rounds):
+        self.rounds = list(rounds)
+        self.briefs = []
+
+    def chat_tools(self, messages, tools):
+        self.briefs.append(messages[1]["content"])
+        calls = self.rounds.pop(0) if self.rounds else []
+        return {"content": "DONE" if not calls else "", "tool_calls": calls}
+
+
+class _FakeComposer:
+    label = "Fake-235B"
+
+    def __init__(self, replies, on_complete=None):
+        self.replies = list(replies)
+        self.on_complete = on_complete
+        self.starts = 0
+        self.stops = 0
+        self.schemas = []
+
+    def start(self, on_wait=None):
+        self.starts += 1
+
+    def stop(self):
+        self.stops += 1
+
+    def complete(self, system, message, schema=None, num_predict=None,
+                 think=None, on_token=None):
+        self.schemas.append(schema)
+        if self.on_complete:
+            self.on_complete(on_token)
+        reply = self.replies.pop(0)
+        return reply if isinstance(reply, str) else _json.dumps(reply)
+
+
+class _TypeExecutor:
+    def __init__(self, by_type):
+        self.by_type = by_type
+        self.calls = []
+
+    def execute(self, plan):
+        step = plan["steps"][0]
+        self.calls.append(step)
+        return [self.by_type[step["type"]]]
+
+
+def _deep_agent(gatherer, composer, executor):
+    a = build_agent(FakePlanner([]), executor, FakeModel({}))
+    a.planner_model = gatherer
+    a.composer_model = composer
+    return a
+
+
+_real_unload = _deep.unload_ollama_models
+_deep.unload_ollama_models = lambda agent: None
+
+try:
+    # The gatherer searches, repeats itself (deduplicated), and stops.
+    _search = {"name": "web_search",
+               "arguments": {"query": "London weather", "category": "weather"}}
+    _g = _FakeGatherer([[_search], [_search], []])
+    _c = _FakeComposer([
+        # First draft: the writer sends the gatherer back.
+        {"need_more": "Read C:\\Notes\\trip.txt for the travel date.",
+         "evidence": [], "answer": ""},
+        # Second draft answers from the original web evidence.
+        {"need_more": "", "evidence": ["S3"],
+         "answer": "Right now London is partly cloudy at 30 degrees, with rain possible later."},
+    ])
+    _ex = _TypeExecutor({
+        "web.search": WEB_RESULT,
+        "filesystem.read": {"success": True, "data": "Travel date: 3 March"},
+    })
+    # The hand-back round: the gatherer reads the file it was asked for.
+    _g.rounds = [[_search], [_search], [], [{"name": "filesystem_read",
+                 "arguments": {"path": "C:\\Notes\\trip.txt"}}], []]
+
+    _deep_answer = _deep_agent(_g, _c, _ex).respond("What's the weather in London?")
+
+    check("deep answer comes from the writer and passes grounding",
+          "partly cloudy" in _deep_answer, f"got: {_deep_answer!r}")
+    check("deep gatherer's duplicate call is not run twice",
+          [s["type"] for s in _ex.calls] == ["web.search", "filesystem.read"],
+          f"got: {_ex.calls}")
+    check("writer's request reaches the gatherer verbatim",
+          any("trip.txt for the travel date" in b for b in _g.briefs),
+          f"got: {_g.briefs}")
+    check("writer server runs once per round and is always stopped",
+          _c.starts == 2 and _c.stops == 2, f"starts={_c.starts} stops={_c.stops}")
+    check("writer may ask for more only while rounds remain",
+          _c.schemas[0] is _deep.WRITER_SCHEMA, f"got: {_c.schemas}")
+
+    # Nothing to look up: the writer answers on its own, without a schema.
+    _c2 = _FakeComposer(["Hello! How can I help?"])
+    _direct = _deep_agent(_FakeGatherer([[]]), _c2, _TypeExecutor({})).respond("hi there")
+    check("deep mode with no tools lets the writer answer directly",
+          _direct == "Hello! How can I help?" and _c2.schemas == [None],
+          f"got: {_direct!r}, {_c2.schemas}")
+
+    # Stop pressed while the writer is generating.
+    def _press_stop(on_token):
+        _PROGRESS.stop()
+        on_token(12, 30.0)
+
+    _c3 = _FakeComposer(["unused"], on_complete=_press_stop)
+    _stopped = False
+    try:
+        _deep_agent(_FakeGatherer([[]]), _c3, _TypeExecutor({})).respond("hi")
+    except _Stopped:
+        _stopped = True
+    finally:
+        _PROGRESS.clear()
+    check("stop interrupts the writer mid-generation and stops its server",
+          _stopped and _c3.stops == 1, f"stopped={_stopped} stops={_c3.stops}")
+
+finally:
+    _deep.unload_ollama_models = _real_unload
+
+# The composer is not an Ollama model; `ollama stop` must never see it.
+_MODES["_deep_probe"] = dict(_MODES["fast"], composer="Probe-235B")
+try:
+    _probe = object.__new__(Agent)
+    _probe._build_for_mode("_deep_probe")
+    check("composer is built for a mode that names one, not started, not in Ollama's set",
+          isinstance(_probe.composer_model, LlamaCppModel)
+          and not _probe.composer_model.running
+          and "Probe-235B" not in _probe.models_in_use(),
+          f"got: {_probe.models_in_use()}")
+finally:
+    del _MODES["_deep_probe"]
+
+_usage = _ollama_shaped_usage(
+    {"usage": {"prompt_tokens": 900, "completion_tokens": 40},
+     "timings": {"prompt_ms": 120000}}, 0)
+check("llama.cpp usage maps onto Ollama's fields",
+      _usage["prompt_eval_count"] == 900 and _usage["eval_count"] == 40
+      and _usage["prompt_eval_duration"] == 120000 * 1e6, f"got: {_usage}")
+
+
+class _FakeStream:
+    def __init__(self, lines):
+        self.lines = lines
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.closed = True
+
+    def raise_for_status(self):
+        pass
+
+    def iter_lines(self):
+        yield from self.lines
+
+
+_sse = [
+    b'data: {"choices":[{"delta":{"content":"{\\"answer\\": "}}]}',
+    b"",
+    b'data: {"choices":[{"delta":{"content":"\\"hi\\"}"}}]}',
+    b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}',
+    b"data: [DONE]",
+]
+_stream = _FakeStream(_sse)
+_real_post = _llama.requests.post
+_llama.requests.post = lambda *a, **k: _stream
+try:
+    _streamed = LlamaCppModel(model_path="x.gguf").complete("sys", "msg")
+finally:
+    _llama.requests.post = _real_post
+check("llama.cpp stream is reassembled into the full reply",
+      _streamed == '{"answer": "hi"}' and _stream.closed, f"got: {_streamed!r}")
 
 
 # ----------------------------------------------------------------

@@ -17,6 +17,9 @@ import copy
 from config import (
     BALANCED_MODEL,
     CODE_REPAIR_ATTEMPTS,
+    DEEP_GATHER_MODEL,
+    DEEP_MODEL_LABEL,
+    DEEP_MODEL_PATH,
     FAST_MODEL,
     FAST_VISION_MODEL,
     RESPONSE_MAX_TOKENS,
@@ -54,6 +57,11 @@ from core.chat_prompt import CHAT_SYSTEM_PROMPT
 from core.image_prompt import IMAGE_SYSTEM_PROMPT
 
 from models.ollama_model import OllamaModel
+from models.llamacpp_model import LlamaCppModel
+
+# Imported as a module: deep_mode reads this module's helpers at call
+# time, so the two can import each other safely.
+from core import deep_mode
 
 DEFAULT_BUDGET = 250
 DETAIL_BUDGET = 900
@@ -191,6 +199,26 @@ working means showing the working that actually happened.
 """,
     },
 }
+
+# Deep mode exists only on machines that have the giant model on disk.
+# Every role that talks to Ollama uses the gatherer, so incidental calls
+# (summaries, typo repair) stay quick; "composer" names the llama.cpp
+# model that writes the answers. See core/deep_mode.py.
+if DEEP_MODEL_PATH:
+    MODES["deep"] = {
+        "label": "Deep",
+        "blurb": (
+            "A 20B model gathers the evidence, then a 235B model writes "
+            "the answer. Can take an hour or more."
+        ),
+        "planner": DEEP_GATHER_MODEL,
+        "response": DEEP_GATHER_MODEL,
+        "vision": FAST_VISION_MODEL,
+        "code": DEEP_GATHER_MODEL,
+        "composer": DEEP_MODEL_LABEL,
+        "style": None,
+        "min_sources": 2,
+    }
 
 DEFAULT_MODE = "balanced"
 
@@ -2874,6 +2902,14 @@ class Agent:
         )
         self.code_model = OllamaModel(config["code"])
 
+        # Not an Ollama model, so deliberately absent from
+        # models_in_use(): `ollama stop` means nothing to it. Its server
+        # only runs while it is writing.
+        self.composer_model = (
+            LlamaCppModel(label=config["composer"])
+            if config.get("composer") else None
+        )
+
         self.response_supports_thinking = _supports_thinking(config["response"])
         self.response_style = config.get("style")
 
@@ -2921,7 +2957,7 @@ class Agent:
         previous_mode = self.mode
         runtime_keys = {
             "planner_model", "response_model", "vision_model", "code_model",
-            "response_supports_thinking", "response_style", "search_results",
+            "composer_model", "response_supports_thinking", "response_style", "search_results",
             "min_sources", "force_compute", "self_check", "router", "planner",
             "executor",
         }
@@ -3647,6 +3683,12 @@ ANSWER
         if forced_step or pending_route:
             route = "capability"
 
+        elif getattr(self, "composer_model", None) is not None:
+            # Deep mode has no router: its gatherer decides for itself
+            # whether anything needs looking up, and the writer answers
+            # directly when it does not.
+            route = "capability"
+
         else:
             PROGRESS.set("Working out what you need", "route")
             _t0 = time.perf_counter()
@@ -3943,6 +3985,18 @@ Return only the answer.""",
             if (not forced_step or continue_after_forced)
             else 0
         )
+
+        if getattr(self, "composer_model", None) is not None:
+            # Deep mode: the gatherer replaces the planner loop, building
+            # on any step Step 0 already forced. Nothing gathered means
+            # the question needs no evidence.
+            deep_mode.gather(
+                self, grounding_request, steps, results, executed, seen,
+            )
+            remaining_steps = 0
+
+            if not steps:
+                return deep_mode.answer_directly(self, message)
 
         for _ in range(remaining_steps):
 
@@ -4386,7 +4440,9 @@ Return only the answer.""",
         # Formatting it in code saves a model call and prevents a model
         # from dropping conditions, changing a number, or replying with
         # Python's bare True/False representation.
-        if len(steps) == 1 and len(results) == 1:
+        # Skipped in Deep mode, where the point is that the large model
+        # writes every answer.
+        if len(steps) == 1 and len(results) == 1 and getattr(self, "composer_model", None) is None:
             direct_answer = _structured_result_answer(
                 grounding_request, steps[0], results[0]
             )
@@ -4420,16 +4476,28 @@ Return only the answer.""",
         # -----------------------------
         # Step 4 - Evidence-anchored final response
         # -----------------------------
-        
-        prompt, sentence_map, sentence_origin = PromptBuilder.build(
-            self.state,
-            grounding_request,
-            plan,
-            results
-        )
 
+        _t4 = time.perf_counter()
 
-        grounded_message = f"""{_grounding_line()}
+        if getattr(self, "composer_model", None) is not None:
+            # The writer may send the gatherer back for more, so the
+            # plan and results it returns can be longer than these.
+            (
+                raw_response, prompt, plan, steps, results,
+                sentence_map, sentence_origin,
+            ) = deep_mode.compose(
+                self, grounding_request, steps, results, executed, seen,
+            )
+
+        else:
+            prompt, sentence_map, sentence_origin = PromptBuilder.build(
+                self.state,
+                grounding_request,
+                plan,
+                results
+            )
+
+            grounded_message = f"""{_grounding_line()}
 Current User Request:
 
 {grounding_request}
@@ -4437,23 +4505,24 @@ Current User Request:
 {prompt}
 """
 
-        grounded_system_prompt = _select_grounded_prompt(plan["steps"])
+            grounded_system_prompt = _select_grounded_prompt(plan["steps"])
+
+            PROGRESS.set("Composing the answer", "compose")
+
+            raw_response = self.response_model.complete(
+                self._styled(grounded_system_prompt),
+                grounded_message,
+                schema=(
+                    _grounded_schema_for(grounding_request)
+                    if any(s.get("type") == "web.search" for s in plan["steps"])
+                    else GROUNDED_SCHEMA
+                ),
+                num_predict=RESPONSE_MAX_TOKENS,
+                think=getattr(self, "response_supports_thinking", False)
+            )
+
         has_web_steps = any(
             step.get("type") == "web.search" for step in plan["steps"]
-        )
-
-        PROGRESS.set("Composing the answer", "compose")
-
-        _t4 = time.perf_counter()
-        raw_response = self.response_model.complete(
-            self._styled(grounded_system_prompt),
-            grounded_message,
-            schema=(
-                _grounded_schema_for(grounding_request)
-                if has_web_steps else GROUNDED_SCHEMA
-            ),
-            num_predict=RESPONSE_MAX_TOKENS,
-            think=getattr(self, "response_supports_thinking", False)
         )
         print(f"[TIMING] grounded response: {time.perf_counter() - _t4:.2f}s")
 
@@ -4853,6 +4922,14 @@ Current User Request:
         return answer
 
     def shutdown(self):
+
+        composer = getattr(self, "composer_model", None)
+
+        if composer is not None:
+            try:
+                composer.stop()
+            except Exception:
+                pass
 
         stopped = set()
 

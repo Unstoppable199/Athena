@@ -3,6 +3,7 @@ Ollama model wrapper.
 """
 
 from ollama import Client
+import json
 import time
 from models.base import BaseModel
 import re
@@ -281,3 +282,44 @@ class OllamaModel(BaseModel):
         )
         
         return response["message"]["content"]
+
+    def chat_tools(self, messages, tools):
+        """One turn of a native tool-calling conversation.
+
+        Returns the assistant message as a plain dict with "content"
+        and "tool_calls" (a list of {"name", "arguments"}). Only Deep
+        mode's gatherer uses this; the other modes plan with a JSON
+        schema instead, which suits small models better.
+        """
+
+        _call_start = time.perf_counter()
+
+        response = _CLIENT.chat(
+            model=self.model_name,
+            messages=messages,
+            tools=tools,
+            options={"num_ctx": NUM_CTX},
+            keep_alive=self.keep_alive,
+        )
+
+        print(f"[OLLAMA TOOLS] {time.perf_counter() - _call_start:.2f}s")
+
+        USAGE.record(response)
+        _warn_if_truncated(response, "chat_tools")
+
+        message = response.get("message") or {}
+        calls = []
+
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            arguments = function.get("arguments") or {}
+
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except ValueError:
+                    arguments = {}
+
+            calls.append({"name": function.get("name"), "arguments": dict(arguments)})
+
+        return {"content": message.get("content") or "", "tool_calls": calls}

@@ -292,7 +292,9 @@ def modes():
                 "name": name,
                 "label": config["label"],
                 "blurb": config["blurb"],
-                "model": config["response"],
+                # Deep mode's answers come from its composer, not the
+                # Ollama gatherer that fills the response slot.
+                "model": config.get("composer") or config["response"],
             }
             for name, config in MODES.items()
         ],

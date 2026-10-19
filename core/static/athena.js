@@ -594,6 +594,12 @@
 
   function fmtDuration(seconds) {
     if (seconds < 60) return seconds.toFixed(1) + "s";
+    // Deep mode answers can run past an hour; "125m 00s" is hard to read.
+    if (seconds >= 3600) {
+      const h = Math.floor(seconds / 3600);
+      const mins = Math.floor((seconds % 3600) / 60);
+      return h + "h " + String(mins).padStart(2, "0") + "m";
+    }
     const m = Math.floor(seconds / 60);
     const s = Math.round(seconds % 60);
     return m + "m " + String(s).padStart(2, "0") + "s";
