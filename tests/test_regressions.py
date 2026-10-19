@@ -5553,12 +5553,21 @@ check("the writer's threads and flash attention come from writing, its batch fro
       _bench.recommend_writer(_rows) == {"threads": 16, "flash_attn": True, "ubatch": 2048},
       f"got: {_bench.recommend_writer(_rows)}")
 
-check("GPU layers start at Ollama's choice and step down 2, 4, 8... to none",
-      _bench.current_layers(36, 6_000, 6_000) == 37
-      and _bench.current_layers(48, 10_000, 8_000) == 39
-      and _bench.current_layers(0, 10, 5) is None
-      and _bench.layer_steps(20) == [20, 18, 16, 12, 4, 0]
-      and _bench.layer_steps(None) == [])
+# gemma3:12b's profile as read from its tensors, and what it used on an
+# RTX 4060: 6.5 GB at 38 layers, 7.65 at 48, and past the card at 49.
+_gemma12 = {"layers": 48, "size_gb": 7.575, "block_gb": 0.1254, "kv_gb": 0.0156,
+            "output_gb": 0.769, "fixed_gb": 0.785, "moe": False, "measured": True}
+check("GPU memory per layer comes from the model's tensors, not the file size",
+      _rl.layers_within(_gemma12, 7.85) == 48
+      and abs(_rl.gpu_need_gb(_gemma12, 38) - 6.4) < 0.2
+      and abs(_rl.gpu_need_gb(_gemma12, 48) - 7.55) < 0.2
+      and _rl.gpu_need_gb(_gemma12, 49) > 8.0)
+check("a rough (layers, size) layout still gives the old answer",
+      _rl.gpu_layers((24, 12.0), 7.5, None, {"ram_gb": 64}) == int((7.5 - 1.5) / 0.48))
+check("the benchmark steps GPU layers up from just below what should fit to every layer",
+      _bench.layer_steps_up(_gemma12, 8.0) == [45, 46, 47, 48, 49]
+      and _bench.layer_steps_up((24, 12.0), 8.0)[0] == 10
+      and _bench.layer_steps_up((24, 12.0), 8.0)[-1] == 25)
 
 _wrows = [
     {"threads": 8, "ubatch": 512, "flash_attn": True, "ram_gb": None, "n_prompt": 0, "n_gen": 16, "tps": 0.20},
@@ -5581,7 +5590,8 @@ check("the writer gets the fewest cores that still write at full speed",
 
 # A whole model, stepped down with made-up speeds.
 _hw_fake = {"cpu_threads": 16, "cpu_physical": 8, "vram_gb": 8.0, "ram_gb": 64.0}
-_layers_at = lambda cap: _rl.gpu_layers(24, 12.0, cap, None, _hw_fake)
+# Layers 10-13 fit (faster with each), 14 overflows the card.
+_gpu_speed = lambda n: 12.0 if n > 13 else 15.0 + (n - 11)
 _threads_speed = {16: 13.0, 12: 15.0, 8: 16.0, 6: 16.1, 4: 12.0}
 _cores_speed = {12: 16.0, 8: 15.9, 6: 12.0}
 _ram_speed = {48.0: 15.9, 32.0: 12.0, 16.0: 11.0}
@@ -5599,7 +5609,7 @@ def _fake_bench(client, model, overrides, base, runner=None):
     elif "num_batch" in overrides:
         gen, read = 15.8, _reads[overrides["num_batch"]]
     elif "num_gpu" in overrides:
-        gen = 16.0 if overrides["num_gpu"] >= _layers_at(6.5) else 12.0
+        gen = _gpu_speed(overrides["num_gpu"])
     else:
         gen = _threads_speed[overrides["num_thread"]]
     return {"threads": overrides.get("num_thread"), "num_gpu": overrides.get("num_gpu"),
@@ -5623,12 +5633,14 @@ try:
 finally:
     _bench.bench_ollama, _bench.runner_limits.supported = _real_bo, _real_sup
 check("each resource is stepped down until the model slows, keeping the lowest at full speed",
-      _out["recommended"] == {"threads": 6, "num_gpu": _layers_at(6.5), "vram_gb": 6.5,
+      # 13 was fastest, but 14 overflowed, so one layer less for headroom.
+      _out["recommended"] == {"threads": 6, "num_gpu": 12,
+                              "vram_gb": round(_rl.gpu_need_gb((24, 12.0), 12), 2),
                               "cores": 8, "ram_gb": 48.0},
       f"got: {_out['recommended']}")
 check("each step down stops at the first slowdown that repeats, not trying everything",
       [a["num_gpu"] for a in _asked if "num_gpu" in a and "num_batch" not in a
-       and "cores" not in a and "ram_gb" not in a][:3] == [_layers_at(7.5), _layers_at(6.5), _layers_at(5.5)]
+       and "cores" not in a and "ram_gb" not in a][:6] == [10, 11, 12, 13, 14, 14]
       and [a["num_batch"] for a in _asked if "num_batch" in a and "cores" not in a] == [1024, 512, 256, 256]
       # 8 at the end: the RAM stage's own run without a cap, on 8 cores.
       and [a["cores"] for a in _asked if "cores" in a and "ram_gb" not in a] == [12, 8, 6, 6, 8]
@@ -5712,10 +5724,8 @@ check("the writer's slowdowns are confirmed before stopping",
       and [c[2] for c in _wcalls if c[2] is not None and c[3] is None] == [12, 8, 8]
       and [c[3] for c in _wcalls if c[3] is not None] == [11.5, 7.5, 7.5])
 
-check("GPU memory steps go 1 GB at a time from what fits, never the whole card",
-      _bench.vram_steps(12.0, 8.0)[0] == 7.5 and _bench.vram_steps(12.0, 8.0)[1] == 6.5
-      and _bench.vram_steps(None, 8.0) == []
-      and _bench.core_steps(_hw_fake, 6) == [12, 8, 6])
+check("core counts step down from every core to the threads in use",
+      _bench.core_steps(_hw_fake, 6) == [12, 8, 6])
 
 _staged = [
     {"stage": "threads", "threads": 4, "num_gpu": None, "num_batch": None, "gen_tps": 15.0, "prompt_tps": 160.0},
@@ -5940,14 +5950,39 @@ _rl.hardware = lambda: {"cpu_threads": 16, "ram_gb": 15.3, "vram_gb": 8.0, "gpu"
 _om._LAYOUT["probe-full-card"] = (24, 12.0)
 try:
     _rl._current = {**_rl.DEFAULTS, "vram_gb": 8.0}
-    check("a GPU cap of the whole card leaves Ollama to place layers itself",
+    check("on the whole card, a model whose tensors can't be read is left to Ollama",
           "num_gpu" not in _om._limit_options("probe-full-card", use_tuning=False))
     _rl._current = {**_rl.DEFAULTS, "vram_gb": 6.0}
     check("a lower GPU cap still sets the layer count",
           "num_gpu" in _om._limit_options("probe-full-card", use_tuning=False))
+
+    _om._PROFILE["probe-dense"] = dict(_gemma12)
+    _om._PROFILE["probe-moe"] = {**_gemma12, "moe": True}
+    _om._PROFILE["probe-small"] = {**_gemma12, "layers": 20}
+    _real_avail = _om._vram_available_gb
+    _om._vram_available_gb = lambda: 7.85
+    _rl._current = {**_rl.DEFAULTS, "vram_gb": 8.0}
+    check("on the whole card a dense model gets the most layers that fit",
+          _om._limit_options("probe-dense", use_tuning=False).get("num_gpu") == 48)
+    check("a mixture-of-experts model keeps Ollama's own split",
+          "num_gpu" not in _om._limit_options("probe-moe", use_tuning=False))
+    check("a model that fits entirely is left as Ollama loads it",
+          "num_gpu" not in _om._limit_options("probe-small", use_tuning=False))
+    _om.AUTO_GPU_LAYERS = False
+    check("Ollama's own split can still be measured",
+          "num_gpu" not in _om._limit_options("probe-dense", use_tuning=False))
+    _om.AUTO_GPU_LAYERS = True
+    _rl._current = {**_rl.DEFAULTS, "vram_gb": 6.5}
+    check("a GPU cap counts each layer at its real size",
+          _om._limit_options("probe-dense", use_tuning=False).get("num_gpu")
+          == _rl.layers_within(_gemma12, 6.5))
+    _om._vram_available_gb = _real_avail
 finally:
     _rl.hardware, _rl._current = _real_hw5, _real_current5
+    _om.AUTO_GPU_LAYERS = True
     _om._LAYOUT.pop("probe-full-card", None)
+    for _probe in ("probe-dense", "probe-moe", "probe-small"):
+        _om._PROFILE.pop(_probe, None)
 
 # Save reloads only the loaded models whose options changed.
 class _PsClient:

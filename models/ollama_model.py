@@ -5,6 +5,7 @@ Ollama model wrapper.
 from ollama import Client, ResponseError
 import httpx
 import json
+import os
 import time
 from models.base import BaseModel
 import re
@@ -243,11 +244,25 @@ def _warn_if_truncated(response, label):
 
 # Layer count and size per model, for turning a VRAM cap into num_gpu.
 _LAYOUT = {}
+_PROFILE = {}
 
-# Context, KV cache and compute buffers that sit on the GPU on top of
-# the weights. Measured loosely on this card at NUM_CTX; a cap that only
-# just fits the layers would spill the context instead.
-_GPU_OVERHEAD_GB = resource_limits.GPU_OVERHEAD_GB
+# On the whole card, dense models get the most layers that fit instead
+# of Ollama's own split. Off only to measure Ollama's choice.
+AUTO_GPU_LAYERS = True
+
+# Bytes per element of Ollama's context cache, by OLLAMA_KV_CACHE_TYPE.
+_KV_BYTES = {"q8_0": 34 / 32, "q4_0": 18 / 32}
+
+# Bytes per weight for the tensor types Ollama's models use.
+_TENSOR_BYTES = {
+    "F32": 4, "F16": 2, "BF16": 2, "Q8_0": 34 / 32, "Q4_0": 18 / 32, "Q4_1": 20 / 32,
+    "Q5_0": 22 / 32, "Q5_1": 24 / 32, "Q2_K": 84 / 256, "Q3_K": 110 / 256,
+    "Q4_K": 144 / 256, "Q5_K": 176 / 256, "Q6_K": 210 / 256, "MXFP4": 17 / 32,
+}
+
+# One layer in this many uses the whole context; the rest only their
+# sliding window. Architectures not listed are assumed to use it all.
+_GLOBAL_EVERY = {"gemma3": 6, "gemma2": 2, "gpt-oss": 2}
 
 
 def _model_layout(model_name):
@@ -282,6 +297,107 @@ def _model_layout(model_name):
     if layout:
         _LAYOUT[model_name] = layout
     return layout
+
+
+def _gpu_profile(model_name):
+    """How a model's GPU memory adds up, from its tensors; None if
+    Ollama can't say. See resource_limits.gpu_need_gb.
+
+    Dividing the file size evenly over the layers overstated each of
+    gemma3:12b's by a quarter (0.155 GB against 0.125): the file also
+    holds a 0.78 GB vision tower and a 0.77 GB embedding table that are
+    no layer's. So a 7.5 GB cap gave 38 layers where 48 fit, and the
+    49th, the output layer, is the 0.77 GB table again.
+    """
+
+    if model_name in _PROFILE:
+        return _PROFILE[model_name]
+
+    profile = None
+
+    try:
+        shown = _CLIENT._client.post("/api/show", json={"model": model_name, "verbose": True}).json()
+        info = shown.get("model_info") or {}
+        arch = info.get("general.architecture") or ""
+        layers = int(info.get(f"{arch}.block_count") or 0)
+
+        groups = {}
+        moe = False
+        for tensor in shown.get("tensors") or []:
+            count = 1
+            for size in tensor.get("shape") or []:
+                count *= size
+            nbytes = count * _TENSOR_BYTES.get(tensor.get("type"), 0.5625)
+            name = tensor.get("name", "")
+            moe = moe or "_exps" in name
+            group = "blk" if name.startswith("blk.") else name.split(".")[0]
+            groups[group] = groups.get(group, 0) + nbytes
+
+        if layers and groups.get("blk"):
+            gb = 1024 ** 3
+            heads_kv = info.get(f"{arch}.attention.head_count_kv") or info.get(f"{arch}.attention.head_count") or 1
+            embd = info.get(f"{arch}.embedding_length") or 0
+            heads = info.get(f"{arch}.attention.head_count") or 1
+            key = info.get(f"{arch}.attention.key_length") or embd // heads
+            value = info.get(f"{arch}.attention.value_length") or embd // heads
+            per_token = (heads_kv if isinstance(heads_kv, int) else max(heads_kv)) * (key + value)
+            kv_bytes = _KV_BYTES.get(os.environ.get("OLLAMA_KV_CACHE_TYPE", "").lower(), 2)
+            window = info.get(f"{arch}.attention.sliding_window")
+            every = _GLOBAL_EVERY.get(arch, 1) if window else 1
+            context = NUM_CTX
+            local = min(context, window or context)
+            average_context = (context + (every - 1) * local) / every
+
+            output = groups.get("output") or groups.get("token_embd") or 0
+            fixed = sum(v for k, v in groups.items()
+                        if k not in ("blk", "output", "token_embd", "output_norm"))
+            profile = {
+                "layers": layers,
+                "size_gb": sum(groups.values()) / gb,
+                "block_gb": groups["blk"] / layers / gb,
+                "kv_gb": average_context * per_token * kv_bytes / gb,
+                "output_gb": output / gb,
+                "fixed_gb": fixed / gb,
+                "moe": moe or bool(info.get(f"{arch}.expert_count")),
+                "measured": True,
+            }
+    except Exception as error:
+        print(f"[LIMITS] could not read the tensors of {model_name}: {error}")
+
+    if profile:
+        _PROFILE[model_name] = profile
+    return profile
+
+
+_AVAILABLE = {"at": 0.0, "gb": None}
+
+# GPU memory a loaded model's runner holds beyond the size Ollama
+# reports for it: 0.57 GB for gemma3:12b at 38 layers, 0.74 at 48.
+_RUNNER_EXTRA_GB = 0.55
+
+
+def _vram_available_gb():
+    """GPU memory Athena's models may fill: the card, less what other
+    programs hold now and a margin. Refreshed every 20 seconds."""
+
+    if time.time() - _AVAILABLE["at"] < 20 and _AVAILABLE["gb"] is not None:
+        return _AVAILABLE["gb"]
+
+    total = resource_limits.hardware().get("vram_gb") or 0
+    available = total
+    try:
+        free = resource_limits.free_vram_gb()
+        if free is not None:
+            # Ollama's own models are counted as free: loading with new
+            # settings replaces them.
+            running = _CLIENT.ps().get("models") or []
+            loaded = sum(m.get("size_vram") or 0 for m in running) / 1024 ** 3
+            available = min(total, free + loaded + _RUNNER_EXTRA_GB * len(running))
+    except Exception:
+        pass
+
+    _AVAILABLE.update(at=time.time(), gb=available - resource_limits.VRAM_MARGIN_GB)
+    return _AVAILABLE["gb"]
 
 
 def model_size_gb(model_name):
@@ -329,14 +445,26 @@ def _limit_options(model_name, use_tuning: bool = True) -> dict:
         limits["vram_gb"] = None
 
     if limits.get("vram_gb") or tuned_layers is not None:
-        layout = _model_layout(model_name)
+        layout = _gpu_profile(model_name) or _model_layout(model_name)
 
         if layout:
-            layers, size_gb = layout
-            on_gpu = resource_limits.gpu_layers(layers, size_gb, limits.get("vram_gb"),
+            on_gpu = resource_limits.gpu_layers(layout, limits.get("vram_gb"),
                                                 tuned_layers, resource_limits.hardware())
             if on_gpu is not None:
                 options["num_gpu"] = on_gpu
+
+    # The whole card: as many layers as fit. Ollama's own split left
+    # gemma3:12b at 4.9 GB of an 8 GB card and 11 tok/s; 48 layers in
+    # 7.6 GB wrote 26. Not for mixture-of-experts models such as
+    # gpt-oss, which Ollama splits better itself (29 tok/s against 17).
+    elif AUTO_GPU_LAYERS:
+        profile = _gpu_profile(model_name)
+
+        if profile and not profile["moe"]:
+            fit = resource_limits.layers_within(profile, _vram_available_gb())
+            if fit < profile["layers"] + 1:
+                options["num_gpu"] = resource_limits.gpu_layers(
+                    profile, None, fit, resource_limits.hardware())
 
     return options
 

@@ -8,9 +8,11 @@ One resource at a time, each winner carried into the next:
 
     Ollama models
       1. threads      every thread, then fewer, down to 4
-      2. GPU memory   what keeps every layer on the GPU (or the whole
-                      card), then 1 GB less at a time, against the speed
-                      Ollama gets placing layers itself
+      2. GPU layers   stepped UP from two below what should fit, one
+                      layer at a time, until writing slows: the card
+                      overflows into shared system memory. One layer less
+                      than the fastest is kept, clear of that edge.
+                      Compared with Ollama placing the layers itself
       3. batch size   1024, 512, 256 prompt tokens at once, by reading speed
       4. cores        every core, then fewer, down to the threads in use
       5. RAM          no cap, then 75%, 50%, 25% of the machine's RAM
@@ -52,12 +54,10 @@ from datetime import datetime
 from pathlib import Path
 
 from config import WORKSPACE_DIR
-import math
-
 from services import runner_limits
 from services.telemetry import Telemetry
-from services.resource_limits import (MIN_CPU_THREADS, MIN_RAM_GB, MIN_VRAM_GB,
-                                      apply_ram_cap, full_gpu_gb, gpu_layers)
+from services.resource_limits import (MIN_CPU_THREADS, MIN_RAM_GB, VRAM_MARGIN_GB,
+                                      apply_ram_cap, as_profile, gpu_need_gb, layers_within)
 
 
 RESULTS_FILE = WORKSPACE_DIR / "benchmark.json"
@@ -118,48 +118,14 @@ def thread_steps(hw: dict, floor: int = MIN_CPU_THREADS) -> list:
     return sorted((v for v in values if v >= floor), reverse=True)
 
 
-def current_layers(total_layers: int, size: int, size_vram: int):
-    """How many layers Ollama put on the GPU, from how much of the model
-    sits in VRAM; None if that can't be told."""
+def layer_steps_up(layout, vram_total) -> list:
+    """GPU layer counts to try, fewest first: from two below what should
+    fit on the whole card up to every layer, output layer included."""
 
-    if not total_layers or not size:
-        return None
-
-    layers = total_layers + 1   # the output layer counts as one more
-    if (size_vram or 0) >= size * 0.98:
-        return layers
-    return max(0, min(layers, round(layers * (size_vram or 0) / size)))
-
-
-def layer_steps(current: int) -> list:
-    """GPU layer counts to try: Ollama's choice, then 2, 4, 8... fewer."""
-
-    if current is None:
-        return []
-
-    steps, drop = [current], 2
-    while current - drop > 0:
-        steps.append(current - drop)
-        drop *= 2
-    if current > 0:
-        steps.append(0)
-    return steps
-
-
-def vram_steps(size_gb: float, vram_total, floor: float = MIN_VRAM_GB) -> list:
-    """GPU memory caps to try, most first: from what keeps every layer
-    on the GPU (or just under the whole card, which is no cap), 1 GB at
-    a time down to the floor."""
-
-    if not size_gb or not vram_total:
-        return []
-
-    top = min(full_gpu_gb(size_gb), vram_total - 0.5)
-    cap, steps = math.floor(top * 2) / 2, []
-    while cap >= floor:
-        steps.append(cap)
-        cap -= 1.0
-    return steps
+    p = as_profile(layout)
+    top = p["layers"] + 1
+    fit = layers_within(p, vram_total - VRAM_MARGIN_GB) if vram_total else top
+    return list(range(max(1, min(fit, top) - 2), top + 1))
 
 
 def core_steps(hw: dict, threads: int) -> list:
@@ -305,19 +271,25 @@ def recommend_ollama(configs: list) -> dict:
         return recommended
     recommended["threads"] = best["threads"]
 
-    # GPU memory: the least that writes as fast as Ollama's own placement
-    # (gpt-oss:20b wrote 22 tok/s with a forced layer count, 29 left to
-    # itself, so its own choice stands unless a cap keeps up).
+    # GPU layers: the fastest count, unless Ollama's own placement was
+    # faster (gpt-oss:20b wrote 29 tok/s left to itself, 17 forced).
     vram_rows = [c for c in configs if c.get("stage") == "vram"
                  and c["threads"] == best["threads"] and c.get("gen_tps")]
     gpu_rows = [c for c in configs if c.get("stage") == "gpu"
                 and c["threads"] == best["threads"] and c.get("gen_tps")]
     if vram_rows:
-        top = max([best["gen_tps"]] + [c["gen_tps"] for c in vram_rows])
-        chosen = lowest_keeping_up(vram_rows, "vram_gb", top)
-        if chosen:
-            recommended["num_gpu"] = chosen["num_gpu"]
-            recommended["vram_gb"] = chosen["vram_gb"]
+        fastest = max(vram_rows, key=lambda c: c["gen_tps"])
+        # When one more layer overflowed the card, the fastest count is at
+        # the edge, and where the edge falls moves with other programs'
+        # use of the card; one layer less keeps clear of it.
+        if any(c["num_gpu"] > fastest["num_gpu"] for c in vram_rows):
+            below = [c for c in vram_rows if c["num_gpu"] == fastest["num_gpu"] - 1]
+            if below:
+                fastest = max(below, key=lambda c: c["gen_tps"])
+        if fastest["gen_tps"] >= best["gen_tps"] * (1 - TOLERANCE):
+            recommended["num_gpu"] = fastest["num_gpu"]
+            if fastest.get("vram_gb"):
+                recommended["vram_gb"] = fastest["vram_gb"]
     elif gpu_rows:
         # Results from before GPU memory was measured in GB.
         top = max([best["gen_tps"]] + [c["gen_tps"] for c in gpu_rows])
@@ -616,7 +588,8 @@ class BenchmarkRunner:
 
         `hold`/`release` take and give back Athena's turn lock around the
         whole run, so no reply competes with the benchmark for the GPU.
-        `layout(model)` gives (layers, size_gb) for the GPU-layer stage.
+        `layout(model)` gives the model's GPU profile (or (layers,
+        size_gb)) for the GPU-layer stage.
         """
 
         with self._lock:
@@ -714,30 +687,21 @@ class BenchmarkRunner:
         if not best:
             return {"kind": "ollama", "configs": configs, "recommended": {}}
 
-        # 2. GPU memory, 1 GB less at a time. Each cap becomes a layer count
-        # the way Athena turns the slider into one; caps that give the same
-        # count as the one above run the same, so they aren't measured again.
+        # 2. GPU layers, stepped up until the card overflows and writing
+        # slows. Each count's GPU memory is worked out the way Athena
+        # turns the slider into layers, for the slider after Apply.
         shape = layout(model)
         if shape:
-            layers, size_gb = shape
-            tried, last = [best], None
-            for cap in vram_steps(size_gb, hardware.get("vram_gb")):
-                on_gpu = gpu_layers(layers, size_gb, cap, None, hardware or None)
-                if last is not None and last["num_gpu"] == on_gpu:
-                    last = {**last, "vram_gb": cap}
-                    configs.append(last)
-                    continue
-                overrides = {"num_thread": best["threads"], "num_gpu": on_gpu}
-                result = measure("vram", f"{cap:g} GB GPU memory", overrides,
-                                 note={"vram_gb": cap})
+            tried = []
+            for layers in layer_steps_up(shape, hardware.get("vram_gb")):
+                overrides = {"num_thread": best["threads"], "num_gpu": layers}
+                note = {"vram_gb": round(gpu_need_gb(shape, layers), 2)}
+                result = measure("vram", f"{layers} GPU layers", overrides, note=note)
                 if result is None:
                     break
                 tried.append(result)
-                stop = confirm(tried, result, lambda: measure(
-                    "vram", f"{cap:g} GB GPU memory (again)", overrides,
-                    note={"vram_gb": cap}), "gen_tps")
-                last = tried[-1]
-                if stop:
+                if confirm(tried, result, lambda: measure(
+                        "vram", f"{layers} GPU layers (again)", overrides, note=note), "gen_tps"):
                     break
 
         partial = recommend_ollama(configs)

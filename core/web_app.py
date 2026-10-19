@@ -32,7 +32,8 @@ from core.agent import (
     Agent, PROGRESS, RESPONSE_MODEL, MODES, RETIRED_MODES, Stopped,
     resolve_mode,
 )
-from models.ollama_model import USAGE, ModelResourceError, _model_layout, model_size_gb
+from models.ollama_model import (USAGE, ModelResourceError, _gpu_profile, _model_layout,
+                                 model_size_gb)
 from services import benchmark, resource_limits, runner_limits, tuning
 
 # Normally main.py has already done this, but this module is also a
@@ -598,7 +599,7 @@ def start_benchmark(request: BenchmarkRequest):
         base_options=base_options,
         before_writer=before_writer,
         release=_TURN.release,
-        layout=_model_layout,
+        layout=lambda model: _gpu_profile(model) or _model_layout(model),
     )
 
     if not started:

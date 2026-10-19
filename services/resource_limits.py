@@ -92,7 +92,54 @@ def model_ram_budget_gb(hw: dict) -> float:
     return (hw.get("ram_gb") or 8.0) * RAM_SHARE_FOR_MODELS
 
 
-def gpu_layers(layers: int, size_gb: float, vram_gb=None, tuned=None, hw: dict = None):
+# Compute buffers on the GPU beside the weights and context cache. With
+# this, gemma3:12b's use at 38 to 48 layers on an RTX 4060 was predicted
+# within 0.15 GB, always on the high side.
+COMPUTE_BUFFER_GB = 0.15
+# GPU memory left free when Athena fills the card. The last layer that
+# fits is unstable: 48 of gemma3:12b's layers wrote 26 tok/s in one run
+# and overflowed to 19 in the next with the same memory in use, as other
+# programs' use of the card moved. 0.4 GB keeps it at 46 layers, which
+# wrote 21 tok/s in every run, against 11 for Ollama's own split.
+VRAM_MARGIN_GB = 0.4
+
+
+def as_profile(layout) -> dict:
+    """A model's GPU profile from its tensors (a dict, see
+    models/ollama_model._gpu_profile), or a rough one from (layers,
+    size_gb) that spreads the file evenly over the layers, as Athena did
+    before it read tensor sizes."""
+
+    if isinstance(layout, dict):
+        return layout
+    layers, size_gb = layout
+    per_layer = size_gb / (layers + 1)
+    return {"layers": layers, "size_gb": size_gb, "block_gb": per_layer, "kv_gb": 0.0,
+            "output_gb": per_layer, "fixed_gb": GPU_OVERHEAD_GB - COMPUTE_BUFFER_GB,
+            "moe": False, "measured": False}
+
+
+def gpu_need_gb(layout, on_gpu: int) -> float:
+    """GPU memory a model needs with `on_gpu` layers there; the last of
+    its layers + 1 is the output layer."""
+
+    p = as_profile(layout)
+    blocks = min(on_gpu, p["layers"])
+    need = p["fixed_gb"] + COMPUTE_BUFFER_GB + blocks * (p["block_gb"] + p["kv_gb"])
+    if on_gpu > p["layers"]:
+        need += p["output_gb"]
+    return need
+
+
+def layers_within(layout, vram_gb: float) -> int:
+    """The most layers whose need fits in `vram_gb`."""
+
+    p = as_profile(layout)
+    fitting = [n for n in range(p["layers"] + 2) if gpu_need_gb(p, n) <= vram_gb]
+    return max(fitting) if fitting else 0
+
+
+def gpu_layers(layout, vram_gb=None, tuned=None, hw: dict = None):
     """Layers of a model to keep on the GPU under a GPU memory cap and/or
     a tuned layer count; None when neither applies.
 
@@ -102,29 +149,23 @@ def gpu_layers(layers: int, size_gb: float, vram_gb=None, tuned=None, hw: dict =
     is quietly exceeded.
     """
 
-    per_layer = size_gb / (layers + 1)   # the output layer counts as one more
+    p = as_profile(layout)
     choices = []
 
     if tuned is not None:
         choices.append(int(tuned))
     if vram_gb:
-        choices.append(int(max(vram_gb - GPU_OVERHEAD_GB, 0) / per_layer))
+        choices.append(layers_within(p, vram_gb))
 
     if not choices:
         return None
 
     on_gpu = min(choices)
-    spill = size_gb - model_ram_budget_gb(hw or hardware())
+    spill = p["size_gb"] - model_ram_budget_gb(hw or hardware())
     if spill > 0:
-        on_gpu = max(on_gpu, math.ceil(spill / per_layer))
+        on_gpu = max(on_gpu, math.ceil(spill / p["block_gb"]))
 
-    return max(0, min(layers + 1, on_gpu))
-
-
-def full_gpu_gb(size_gb: float) -> float:
-    """The GPU memory cap that keeps every layer of a model on the GPU."""
-
-    return math.ceil((size_gb + GPU_OVERHEAD_GB) * 2) / 2
+    return max(0, min(p["layers"] + 1, on_gpu))
 
 
 def minimums(hw: dict = None, model_sizes_gb=()) -> dict:
