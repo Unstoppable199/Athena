@@ -268,7 +268,7 @@
     position: absolute;
     right: 48px;         /* lines up with the header's own padding */
     top: calc(100% + 8px);
-    width: 580px;        /* SIZE: width of the history panel */
+    width: 660px;        /* SIZE: width of the history panel */
     max-width: calc(100vw - 32px);
     max-height: 78vh;    /* SIZE: how far down the panel may reach */
     display: flex;       /* so the heading stays put while the list scrolls */
@@ -296,8 +296,9 @@
     position: absolute;
     right: 48px;
     top: calc(100% + 8px);
-    width: 520px;        /* SIZE: width of the limits panel */
-    max-width: calc(100vw - 32px);
+    width: 700px;        /* SIZE: width of the limits panel */
+    /* Room for the 48px right offset plus a 16px gutter on the left. */
+    max-width: calc(100vw - 64px);
     max-height: 82vh;
     display: flex;
     flex-direction: column;
@@ -317,21 +318,21 @@
     padding: 14px 18px 16px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    font-size: 15px;
+    gap: 16px;
+    font-size: 19px;      /* SIZE: text in the limits panel */
   }
 
   .limits-hw, .limits-hint {
     margin: 0;
     color: var(--muted);
-    font-size: 13px;
+    font-size: 17px;      /* SIZE: explanations in the limits panel */
     line-height: 1.5;
   }
 
   .limits-notes {
     margin: 0;
     color: var(--danger);
-    font-size: 13px;
+    font-size: 17px;
     line-height: 1.5;
     white-space: pre-line;
   }
@@ -341,7 +342,7 @@
   .limits-section {
     margin-top: 4px;
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: 15px;
     letter-spacing: 0.04em;
     text-transform: uppercase;
     color: var(--muted);
@@ -349,7 +350,7 @@
 
   .limit-row {
     display: grid;
-    grid-template-columns: 170px 1fr 84px;
+    grid-template-columns: 230px 1fr 120px;
     align-items: center;
     gap: 12px;
   }
@@ -365,12 +366,17 @@
 
   .limit-row input[type="range"] { width: 100%; accent-color: var(--accent); }
   .limit-row input[type="range"]:disabled { opacity: 0.35; }
-  .limit-row input[type="checkbox"], .limit-toggle input { accent-color: var(--accent); }
+  .limit-row input[type="checkbox"], .limit-toggle input {
+    accent-color: var(--accent);
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+  }
 
   .limit-value {
     text-align: right;
     font-family: var(--font-mono);
-    font-size: 13px;
+    font-size: 17px;
     color: var(--muted);
     white-space: nowrap;
   }
@@ -382,11 +388,11 @@
     gap: 14px;
   }
 
-  #limits-status { color: var(--muted); font-size: 13px; }
+  #limits-status { color: var(--muted); font-size: 17px; }
 
   @media (max-width: 640px) {
     #limits-panel { right: 16px; }
-    .limit-row { grid-template-columns: 1fr 72px; }
+    .limit-row { grid-template-columns: 1fr 100px; }
     .limit-row label { grid-column: 1 / -1; }
   }
 
@@ -411,7 +417,7 @@
     padding: 14px 16px;
     border-bottom: 1px solid var(--border);
     font-family: var(--font-mono);
-    font-size: 15px;
+    font-size: 18px;      /* SIZE: panel headings */
     letter-spacing: 0.04em;
     text-transform: uppercase;   /* reads as a heading, not a row */
     color: var(--muted);
@@ -419,9 +425,9 @@
   }
 
   .history-head .icon-btn {
-    width: 28px;
-    height: 28px;
-    font-size: 17px;
+    width: 34px;
+    height: 34px;
+    font-size: 21px;
   }
 
   /* One row per saved conversation.
@@ -464,7 +470,7 @@
 
   .history-item .title {
     display: block;
-    font-size: 18px;      /* SIZE: conversation titles in the list */
+    font-size: 21px;      /* SIZE: conversation titles in the list */
     color: var(--text);
     white-space: nowrap;
     overflow: hidden;
@@ -476,7 +482,7 @@
   .history-item .when {
     display: block;
     font-family: var(--font-mono);
-    font-size: 14px;      /* SIZE: the "3 messages - 2 hours ago" line */
+    font-size: 17px;      /* SIZE: the "3 messages - 2 hours ago" line */
     color: var(--muted);
     margin-top: 4px;
   }
