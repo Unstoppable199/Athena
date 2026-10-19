@@ -1,31 +1,27 @@
 """
-Benchmark: find the fastest settings for each model on this machine.
+Benchmark: the least of each resource a model needs to run at full speed.
 
-What runs fastest depends on the hardware, and not always the obvious
-way. On this 8-core, 16-thread laptop, gpt-oss:20b wrote 17% faster with
-4 threads than with 16, because a model split between GPU and CPU is
-limited by memory bandwidth and extra threads only fight over it. So
-every setting that matters is measured rather than guessed, one at a
-time, each winner carried into the next stage:
+Each setting starts at the most this machine has and steps down until the
+model slows by more than 5%; the lowest value before that is recommended.
+Whatever is not needed is left free for the user's other programs. One
+setting at a time, each winner carried into the next:
 
     Ollama models
-      1. threads      half the cores, one per core, every thread
-      2. GPU layers   only for models that don't fit entirely on the GPU:
-                      a few layers either side of Ollama's own choice,
-                      which is cautious and sometimes leaves room unused
-      3. batch size   how many prompt tokens are processed at once; it
-                      mostly changes reading speed and GPU memory use
+      1. threads      every thread, then fewer, down to 4
+      2. GPU layers   Ollama's own choice, then 2, 4, 8... fewer, each
+                      against the speed Ollama gets placing layers itself
+      3. batch size   1024, 512, 256 prompt tokens at once, by reading speed
 
     Ultra's writer (llama.cpp's own llama-bench)
-      1. threads and flash attention, by writing speed
-      2. batch size (and flash attention) by reading a 2048-token prompt:
-         a larger batch reads a long prompt in fewer passes over a model
-         that lives on the SSD
+      1. flash attention, on and off, at every thread
+      2. threads      stepping down as above
+      3. RAM          no cap, then 75%, 50%, 25% of the machine's RAM
+      4. batch size   2048 then 512, by reading a 2048-token prompt
 
-Writing speed decides threads, GPU layers and flash attention; reading
-speed decides batch size, as long as writing is no more than 5% slower.
-Near-ties (within 5%) go to the lighter choice: fewer threads, Ollama's
-own layer count, the default batch.
+More is not always faster: on this 8-core, 16-thread laptop gpt-oss:20b
+wrote 16 tok/s with 4 threads and 13.5 with 16, since a model split
+between GPU and CPU is limited by memory bandwidth. So the step down
+carries on while speed holds, and stops only once it falls.
 
 Results are kept in the workspace and shown in the Limits panel. They
 change nothing until the user presses Apply (see services/tuning.py).
@@ -40,6 +36,7 @@ from datetime import datetime
 from pathlib import Path
 
 from config import WORKSPACE_DIR
+from services.resource_limits import MIN_CPU_THREADS, MIN_RAM_GB, apply_ram_cap
 
 
 RESULTS_FILE = WORKSPACE_DIR / "benchmark.json"
@@ -48,12 +45,17 @@ RESULTS_FILE = WORKSPACE_DIR / "benchmark.json"
 # that a CPU-bound model still finishes in seconds.
 GEN_TOKENS = 64
 
-# Within this fraction of the fastest, the lighter setting is preferred.
+# Slower than the fastest by more than this counts as slowing down;
+# within it, the lighter setting is preferred.
 TOLERANCE = 0.05
 
-# Prompt batch sizes tried for Ollama models (512 is Ollama's default).
-OLLAMA_BATCHES = (256, 512, 1024)
+# Prompt batch sizes tried for Ollama models, largest first (512 is
+# Ollama's default).
+OLLAMA_BATCHES = (1024, 512, 256)
 DEFAULT_BATCH = 512
+
+# Fractions of the machine's RAM tried as a cap on Ultra's writer.
+RAM_FRACTIONS = (0.75, 0.5, 0.25)
 
 # A prompt of a few hundred tokens: long enough to measure reading
 # speed, written for this purpose.
@@ -82,40 +84,72 @@ PROMPT = (
 # Pure helpers (tested)
 # ----------------------------------------------------------------
 
-def thread_candidates(hw: dict) -> list:
-    """Thread counts worth trying: half the cores, one per core, all threads."""
+def thread_steps(hw: dict, floor: int = MIN_CPU_THREADS) -> list:
+    """Thread counts to try, most first: every thread down to the floor."""
 
     threads = hw.get("cpu_threads") or 1
     physical = hw.get("cpu_physical") or max(1, threads // 2)
+    floor = min(floor, threads)
 
-    return sorted({max(1, physical // 2), physical, threads})
+    values = {threads, (threads + physical) // 2, physical,
+              physical * 3 // 4, physical // 2, floor}
+    return sorted((v for v in values if v >= floor), reverse=True)
 
 
-def gpu_layer_candidates(total_layers: int, size: int, size_vram: int) -> list:
-    """GPU layer counts to try around Ollama's choice, or [] if it all fits.
+def current_layers(total_layers: int, size: int, size_vram: int):
+    """How many layers Ollama put on the GPU, from how much of the model
+    sits in VRAM; None if that can't be told."""
 
-    Ollama's choice is estimated from how much of the loaded model sits in
-    VRAM. A model entirely on the GPU has nothing to tune.
-    """
-
-    if not total_layers or not size or size_vram >= size * 0.98:
-        return []
+    if not total_layers or not size:
+        return None
 
     layers = total_layers + 1   # the output layer counts as one more
-    current = round(layers * size_vram / size)
+    if (size_vram or 0) >= size * 0.98:
+        return layers
+    return max(0, min(layers, round(layers * (size_vram or 0) / size)))
 
-    return sorted({
-        n for n in (current - 4, current + 2, current + 4)
-        if 0 <= n <= layers and n != current
-    })
+
+def layer_steps(current: int) -> list:
+    """GPU layer counts to try: Ollama's choice, then 2, 4, 8... fewer."""
+
+    if current is None:
+        return []
+
+    steps, drop = [current], 2
+    while current - drop > 0:
+        steps.append(current - drop)
+        drop *= 2
+    if current > 0:
+        steps.append(0)
+    return steps
+
+
+def ram_steps(total_gb, floor: float = MIN_RAM_GB) -> list:
+    """RAM caps to try on the writer, after no cap at all, most first."""
+
+    if not total_gb:
+        return []
+
+    caps = {max(floor, round(total_gb * f * 2) / 2) for f in RAM_FRACTIONS}
+    return sorted((c for c in caps if c < total_gb), reverse=True)
+
+
+def slowed(results: list, key: str) -> bool:
+    """True once the latest measurement is more than TOLERANCE below the
+    fastest so far: the point to stop stepping down."""
+
+    usable = [r for r in results if r.get(key)]
+    if len(usable) < 2 or usable[-1] is not results[-1]:
+        return False
+    return usable[-1][key] < max(r[key] for r in usable) * (1 - TOLERANCE)
 
 
 def pick_best(configs: list, key: str, prefer: str = "threads", default=None):
     """The config with the highest `key`; near-ties go to the lighter one.
 
-    Lighter means the smaller `prefer` value, except that a config whose
-    `prefer` is None (Ollama choosing for itself) or equals `default`
-    wins any near-tie outright.
+    Lighter means the smaller `prefer` value. A config whose `prefer` is
+    None is taken to be using `default`; with no default given, it wins
+    any near-tie outright.
     """
 
     usable = [c for c in configs if c.get(key)]
@@ -128,7 +162,9 @@ def pick_best(configs: list, key: str, prefer: str = "threads", default=None):
 
     def lightness(c):
         value = c.get(prefer)
-        if value is None or value == default:
+        if value is None:
+            value = default
+        if value is None:
             return (0, 0)
         return (1, value)
 
@@ -155,6 +191,7 @@ def parse_llama_bench(text: str) -> list:
             "threads": item.get("n_threads"),
             "ubatch": item.get("n_ubatch"),
             "flash_attn": bool(item.get("flash_attn")),
+            "ram_gb": None,
             "n_prompt": item.get("n_prompt") or 0,
             "n_gen": item.get("n_gen") or 0,
             "tps": item.get("avg_ts"),
@@ -164,17 +201,27 @@ def parse_llama_bench(text: str) -> list:
 
 
 def recommend_writer(rows: list) -> dict:
-    """Threads and flash attention by writing; batch size by reading."""
+    """Threads and flash attention by writing; RAM by writing at those;
+    batch size by reading."""
 
     writing = [r for r in rows if r["n_gen"] and not r["n_prompt"]]
     reading = [r for r in rows if r["n_prompt"] and not r["n_gen"]]
 
     recommended = {}
 
-    best_writing = pick_best(writing, "tps", prefer="threads")
+    best_writing = pick_best([r for r in writing if r.get("ram_gb") is None], "tps", prefer="threads")
     if best_writing:
         recommended["threads"] = best_writing["threads"]
         recommended["flash_attn"] = best_writing["flash_attn"]
+
+        # The smallest RAM cap that still writes at full speed; no cap
+        # (None) stands for all of it.
+        same = [r for r in writing if r["threads"] == best_writing["threads"]
+                and r["flash_attn"] == best_writing["flash_attn"] and r.get("tps")]
+        top = max(r["tps"] for r in same)
+        capped = [r for r in same if r.get("ram_gb") and r["tps"] >= top * (1 - TOLERANCE)]
+        if capped:
+            recommended["ram_gb"] = min(r["ram_gb"] for r in capped)
 
     # Reading at the flash-attention setting writing chose, where measured.
     same_fa = [r for r in reading if r["flash_attn"] == recommended.get("flash_attn")]
@@ -195,14 +242,20 @@ def recommend_ollama(configs: list) -> dict:
         return recommended
     recommended["threads"] = best["threads"]
 
-    gpu_stage = [c for c in configs if c.get("stage") in ("threads", "gpu")
-                 and c["threads"] == best["threads"]]
-    best_gpu = pick_best(gpu_stage, "gen_tps", prefer="num_gpu")
-    if best_gpu and best_gpu.get("num_gpu") is not None:
-        recommended["num_gpu"] = best_gpu["num_gpu"]
+    # The fewest GPU layers that write as fast as Ollama's own choice.
+    # Forcing a layer count can be slower than Ollama's own placement
+    # (gpt-oss:20b wrote 22 tok/s at the 11 layers Ollama appeared to use,
+    # 29 left to itself), so its choice stands unless one keeps up.
+    gpu_stage = [c for c in configs if c.get("stage") == "gpu"
+                 and c["threads"] == best["threads"] and c.get("gen_tps")]
+    if gpu_stage:
+        top = max([best["gen_tps"]] + [c["gen_tps"] for c in gpu_stage])
+        keeps_up = [c for c in gpu_stage if c["gen_tps"] >= top * (1 - TOLERANCE)]
+        if keeps_up:
+            recommended["num_gpu"] = min(c["num_gpu"] for c in keeps_up)
 
-    # Batch size: the fastest reading, among batches that write within 5%
-    # of the best writing speed seen for this model.
+    # Batch size: the smallest that reads at full speed, among batches
+    # that also write within 5% of the best writing speed seen here.
     batch_stage = [c for c in configs if c.get("stage") in ("gpu", "batch", "threads")
                    and c["threads"] == best["threads"]
                    and c.get("num_gpu") == recommended.get("num_gpu")]
@@ -229,6 +282,8 @@ def describe(recommended: dict) -> str:
         parts.append(f"batch {recommended['ubatch']}")
     if "flash_attn" in recommended:
         parts.append("flash attention " + ("on" if recommended["flash_attn"] else "off"))
+    if recommended.get("ram_gb"):
+        parts.append(f"RAM {recommended['ram_gb']:g} GB")
     return ", ".join(parts)
 
 
@@ -395,10 +450,12 @@ class BenchmarkRunner:
             if self.state["running"]:
                 return False
 
-            threads = thread_candidates(hardware)
-            # An estimate: the GPU stage only runs for models that need it.
-            per_model = len(threads) + len(OLLAMA_BATCHES) - 1 + 3
-            total = len(models) * per_model + (2 if include_writer and writer else 0)
+            threads = thread_steps(hardware)
+            # The most there could be: each step down stops once speed falls.
+            per_model = len(threads) + 4 + len(OLLAMA_BATCHES)
+            writer_steps = (1 + len(threads) + len(RAM_FRACTIONS) + 2
+                            if include_writer and writer else 0)
+            total = len(models) * per_model + writer_steps
             self._stop.clear()
             self.state = {"running": True, "step": "Starting", "done": 0, "total": total,
                           "error": None, "started_at": time.time()}
@@ -429,6 +486,7 @@ class BenchmarkRunner:
         def measure(stage, label, overrides):
             self._check_stop()
             self.state["step"] = f"{model}: {label}"
+            result = None
             try:
                 result = bench_ollama(client, model, overrides, base_options(model))
                 result["stage"] = stage
@@ -436,17 +494,26 @@ class BenchmarkRunner:
             except Exception as error:
                 print(f"[BENCHMARK] {model} ({label}) failed: {error}")
             self.state["done"] += 1
+            return result
+
+        def step_down(stage, values, label, overrides, key="gen_tps", baseline=None):
+            tried = [baseline] if baseline else []
+            for value in values:
+                result = measure(stage, label(value), overrides(value))
+                if result:
+                    tried.append(result)
+                    if slowed(tried, key):
+                        break
 
         # 1. Threads, with Ollama choosing GPU layers and batch.
-        for count in threads:
-            measure("threads", f"{count} threads", {"num_thread": count})
+        step_down("threads", threads, lambda n: f"{n} threads", lambda n: {"num_thread": n})
 
         best = pick_best([c for c in configs if c["stage"] == "threads"], "gen_tps")
         if not best:
             return {"kind": "ollama", "configs": configs, "recommended": {}}
 
-        # 2. GPU layers, if the model doesn't fit entirely on the GPU. Its
-        # own layer choice is read from a clean load at the best threads.
+        # 2. GPU layers, from Ollama's own choice down. Its choice is read
+        # from a clean load at the best threads.
         self.state["step"] = f"{model}: reading its GPU split"
         unload_all(client)
         try:
@@ -458,38 +525,110 @@ class BenchmarkRunner:
             print(f"[BENCHMARK] {model}: could not load to read its GPU split: {error}")
         size, size_vram = loaded_size(client, model)
         shape = layout(model)
-        candidates = gpu_layer_candidates(shape[0] if shape else 0, size, size_vram or 0)
-        for layers in candidates:
-            measure("gpu", f"{layers} GPU layers",
-                    {"num_thread": best["threads"], "num_gpu": layers})
+        start = current_layers(shape[0] if shape else 0, size, size_vram or 0)
+        # Measured against Ollama's own choice at the best threads, so a
+        # forced count that is already slower ends the step down at once.
+        step_down("gpu", layer_steps(start), lambda n: f"{n} GPU layers",
+                  lambda n: {"num_thread": best["threads"], "num_gpu": n}, baseline=best)
 
         partial = recommend_ollama(configs)
 
         # 3. Batch size, at the best threads and GPU layers so far.
-        for batch in OLLAMA_BATCHES:
-            if batch == DEFAULT_BATCH:
-                continue
+        def batch_overrides(batch):
             overrides = {"num_thread": partial["threads"], "num_batch": batch}
             if partial.get("num_gpu") is not None:
                 overrides["num_gpu"] = partial["num_gpu"]
-            measure("batch", f"batch {batch}", overrides)
+            return overrides
+
+        step_down("batch", OLLAMA_BATCHES, lambda n: f"batch {n}", batch_overrides,
+                  key="prompt_tps")
 
         return {"kind": "ollama", "configs": configs, "recommended": recommend_ollama(configs)}
 
-    def _run_llama_bench(self, command) -> list:
+    def _run_llama_bench(self, command, ram_gb=None) -> list:
+        """Rows from one llama-bench run, optionally under a RAM cap.
+
+        Raises RuntimeError if the RAM cap can't be set here.
+        """
+
         log = open(WORKSPACE_DIR / "llama-bench.log", "ab")
         try:
             self._process = subprocess.Popen(
                 command, stdout=subprocess.PIPE, stderr=log,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            if ram_gb:
+                ok, message = apply_ram_cap(self._process.pid, ram_gb)
+                if not ok:
+                    self._process.terminate()
+                    self._process.communicate()
+                    raise RuntimeError(message)
             output, _ = self._process.communicate(timeout=4 * 3600)
         finally:
             log.close()
             self._process = None
 
         self._check_stop()
-        return parse_llama_bench(output.decode("utf-8", errors="replace"))
+        rows = parse_llama_bench(output.decode("utf-8", errors="replace"))
+        for row in rows:
+            row["ram_gb"] = ram_gb
+        return rows
+
+    def _bench_writer(self, writer, hardware, threads) -> list:
+        label = writer["label"]
+
+        def run(step, threads_, ubatches, flash, n_prompt=0, n_gen=16, ram_gb=None):
+            self._check_stop()
+            self.state["step"] = f"{label}: {step} (a long wait)"
+            try:
+                return self._run_llama_bench(writer_command(
+                    writer["exe"], writer["model_path"], threads_, ubatches,
+                    flash=flash, n_prompt=n_prompt, n_gen=n_gen), ram_gb=ram_gb)
+            finally:
+                self.state["done"] += 1
+
+        def writing(rows, ram_gb=None):
+            return [r for r in rows if r["n_gen"] and not r["n_prompt"]
+                    and r.get("ram_gb") == ram_gb]
+
+        # 1. Flash attention, both ways, at every thread.
+        rows = run("flash attention", [threads[0]], [512], ("on", "off"))
+        flash = ("on",) if recommend_writer(rows).get("flash_attn", True) else ("off",)
+        wanted = flash[0] == "on"
+
+        # 2. Threads, stepping down until writing slows.
+        for count in threads[1:]:
+            rows += run(f"{count} threads", [count], [512], flash)
+            if slowed([r for r in writing(rows) if r["flash_attn"] == wanted], "tps"):
+                break
+
+        best_threads = recommend_writer(rows).get("threads") or threads[0]
+
+        # 3. RAM: no cap (measured above), then less and less.
+        baseline = [r for r in writing(rows) if r["threads"] == best_threads
+                    and r["flash_attn"] == wanted]
+        tried = list(baseline[:1])
+        for cap in ram_steps(hardware.get("ram_gb")):
+            try:
+                found = run(f"RAM {cap:g} GB", [best_threads], [512], flash, ram_gb=cap)
+            except RuntimeError as error:
+                print(f"[BENCHMARK] skipping the RAM step: {error}")
+                break
+            rows += found
+            tried += found
+            if slowed(tried, "tps"):
+                break
+
+        # 4. Reading a long prompt: batch size, largest first.
+        reading = []
+        for ubatch in (2048, 512):
+            found = run(f"batch {ubatch}", [best_threads], [ubatch], flash, n_prompt=2048, n_gen=0)
+            rows += found
+            reading += found
+            if slowed(reading, "tps"):
+                break
+
+        return rows
 
     def _run(self, models, hardware, threads, include_writer, writer, client,
              base_options, before_writer, hold, release, layout):
@@ -510,24 +649,7 @@ class BenchmarkRunner:
                 if before_writer:
                     before_writer()
 
-                physical = hardware.get("cpu_physical") or max(1, (hardware.get("cpu_threads") or 2) // 2)
-                writer_threads = sorted({physical, hardware.get("cpu_threads") or physical})
-
-                # 1. Writing speed: threads x flash attention.
-                self.state["step"] = f"{writer['label']}: writing speed (a long wait)"
-                rows = self._run_llama_bench(writer_command(
-                    writer["exe"], writer["model_path"], writer_threads, [512],
-                    n_prompt=0, n_gen=16))
-                self.state["done"] += 1
-
-                best_threads = recommend_writer(rows).get("threads") or physical
-
-                # 2. Reading a long prompt: batch size x flash attention.
-                self.state["step"] = f"{writer['label']}: reading speed (a long wait)"
-                rows += self._run_llama_bench(writer_command(
-                    writer["exe"], writer["model_path"], [best_threads], [512, 2048],
-                    n_prompt=2048, n_gen=0))
-                self.state["done"] += 1
+                rows = self._bench_writer(writer, hardware, threads)
 
                 if not rows:
                     raise RuntimeError("llama-bench produced no results; see workspace/llama-bench.log")

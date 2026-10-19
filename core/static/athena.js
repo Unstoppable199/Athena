@@ -853,6 +853,7 @@
       rec.num_batch ? "batch " + rec.num_batch : null,
       rec.ubatch ? "batch " + rec.ubatch : null,
       rec.flash_attn !== undefined ? "flash attention " + (rec.flash_attn ? "on" : "off") : null,
+      rec.ram_gb ? "RAM " + rec.ram_gb + " GB" : null,
     ].filter(Boolean).join(", ") || "defaults";
   }
 
@@ -863,7 +864,8 @@
 
     if (entry.kind === "llama.cpp") {
       const row = configs.find((c) => c.n_gen && !c.n_prompt && c.threads === rec.threads
-                                      && c.flash_attn === rec.flash_attn);
+                                      && c.flash_attn === rec.flash_attn
+                                      && (c.ram_gb || null) === (rec.ram_gb || null));
       return row ? row.tps : null;
     }
 

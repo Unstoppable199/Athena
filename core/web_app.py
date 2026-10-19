@@ -7,6 +7,7 @@ bound to 127.0.0.1, not exposed on the network.
 """
 
 import base64
+import math
 import subprocess
 import copy
 import re
@@ -32,7 +33,7 @@ from core.agent import (
     Agent, PROGRESS, RESPONSE_MODEL, MODES, RETIRED_MODES, Stopped,
     resolve_mode,
 )
-from models.ollama_model import USAGE, ModelResourceError, model_size_gb
+from models.ollama_model import USAGE, ModelResourceError, _model_layout, model_size_gb
 from services import benchmark, resource_limits, tuning
 
 # Normally main.py has already done this, but this module is also a
@@ -530,7 +531,7 @@ def start_benchmark(request: BenchmarkRequest):
         _TURN.release()
         return {"ok": False, "error": "Wait for the current reply to finish."}
 
-    from models.ollama_model import NUM_CTX, _limit_options, _model_layout
+    from models.ollama_model import NUM_CTX, _limit_options
     from ollama import Client
 
     def base_options(model):
@@ -577,6 +578,52 @@ def stop_benchmark():
     return _benchmark_report()
 
 
+def _applied_limits(recommended: dict, floors: dict) -> dict:
+    """Slider values that match the applied settings.
+
+    Each cap is the most any model was tuned to, so every model still
+    gets its own value: threads from all of them, GPU memory from the
+    layers each Ollama model keeps on the GPU, cores and RAM from Ultra's
+    writer. A model that needs the whole GPU leaves that slider alone.
+    """
+
+    hw = resource_limits.hardware()
+    writer_label = (_ultra_writer() or {}).get("label")
+    writer = recommended.get(writer_label) or {}
+    caps = {}
+
+    threads = [r["threads"] for r in recommended.values() if r.get("threads")]
+    if threads:
+        caps["cpu_threads"] = max(max(threads), floors["cpu_threads"])
+
+    # A model left to place its own layers (forcing a count was slower)
+    # is taken to need the whole GPU: a cap would force a count on it.
+    needs = []
+    for name, rec in recommended.items():
+        if name == writer_label:
+            continue
+        layout = _model_layout(name) if rec.get("num_gpu") is not None else None
+        if not layout:
+            needs.append(math.inf)
+            continue
+        layers, size_gb = layout
+        needs.append(rec["num_gpu"] * size_gb / (layers + 1) + resource_limits.GPU_OVERHEAD_GB)
+    vram = hw.get("vram_gb")
+    if needs and vram and max(needs) < vram:
+        need = max(floors["vram_gb"], math.ceil(max(needs) * 2) / 2)
+        if need < vram:
+            caps["vram_gb"] = need
+
+    if writer.get("threads"):
+        # Threads are kept within the cores, so the cores cap is never
+        # below the threads cap.
+        caps["cpu_cores"] = max(writer["threads"], caps.get("cpu_threads", 0), floors["cpu_cores"])
+    if writer.get("ram_gb"):
+        caps["ram_gb"] = max(writer["ram_gb"], floors["ram_gb"])
+
+    return caps
+
+
 @app.post("/benchmark/apply")
 def apply_benchmark(request: ApplyRequest):
     """Use (or stop using) the benchmark's recommended settings."""
@@ -594,16 +641,11 @@ def apply_benchmark(request: ApplyRequest):
         before = before or resource_limits.load()
         tuning.save(recommended, previous_limits=before)
 
-        # The threads slider shows what is now used: the most any model
-        # was tuned to, so every model still gets its own value.
-        threads = [r["threads"] for r in recommended.values() if r.get("threads")]
-        if threads:
-            try:
-                resource_limits.save(
-                    {**before, "cpu_threads": max(max(threads), floors["cpu_threads"])},
-                    floors=floors)
-            except ValueError as error:
-                print(f"[BENCHMARK] could not set the threads cap: {error}")
+        try:
+            resource_limits.save({**before, **_applied_limits(recommended, floors)},
+                                 floors=floors)
+        except ValueError as error:
+            print(f"[BENCHMARK] could not set the sliders: {error}")
     else:
         before = tuning.previous_limits()
         tuning.clear()

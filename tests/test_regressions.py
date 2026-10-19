@@ -5511,10 +5511,16 @@ import json as _bjson
 import tempfile as _btf
 from services import benchmark as _bench, tuning as _tuning
 
-check("thread counts tried: half the cores, one per core, every thread",
-      _bench.thread_candidates({"cpu_threads": 16, "cpu_physical": 8}) == [4, 8, 16]
-      and _bench.thread_candidates({"cpu_threads": 4, "cpu_physical": 4}) == [2, 4]
-      and _bench.thread_candidates({"cpu_threads": 1}) == [1])
+check("thread counts step down from every thread to the floor",
+      _bench.thread_steps({"cpu_threads": 16, "cpu_physical": 8}) == [16, 12, 8, 6, 4]
+      and _bench.thread_steps({"cpu_threads": 4, "cpu_physical": 4}) == [4]
+      and _bench.thread_steps({"cpu_threads": 1}) == [1])
+check("stepping down stops once speed falls more than 5% below the fastest",
+      _bench.slowed([{"v": 13.0}, {"v": 16.0}, {"v": 15.5}], "v") is False
+      and _bench.slowed([{"v": 13.0}, {"v": 16.0}, {"v": 12.0}], "v") is True
+      and _bench.slowed([{"v": 16.0}], "v") is False)
+check("RAM caps step down from three quarters to the floor",
+      _bench.ram_steps(15.3) == [11.5, 7.5, 4.0] and _bench.ram_steps(None) == [])
 
 _configs = [{"threads": 4, "gen_tps": 20.0}, {"threads": 8, "gen_tps": 30.0},
             {"threads": 16, "gen_tps": 31.0}]
@@ -5534,7 +5540,7 @@ _bench_json = _bjson.dumps([
 ])
 _rows = _bench.parse_llama_bench("build info...\n" + _bench_json)
 check("llama-bench JSON is read even after other output",
-      len(_rows) == 6 and _rows[4] == {"threads": 16, "ubatch": 512, "flash_attn": True,
+      len(_rows) == 6 and _rows[4] == {"threads": 16, "ubatch": 512, "flash_attn": True, "ram_gb": None,
                                        "n_prompt": 0, "n_gen": 16, "tps": 0.18})
 # Writing chose flash attention on, so the batch comes from reading runs
 # with it on (2048 at 21 tok/s), not from the faster run with it off.
@@ -5542,10 +5548,69 @@ check("the writer's threads and flash attention come from writing, its batch fro
       _bench.recommend_writer(_rows) == {"threads": 16, "flash_attn": True, "ubatch": 2048},
       f"got: {_bench.recommend_writer(_rows)}")
 
-check("GPU layers are only tuned for models that don't fit on the GPU",
-      _bench.gpu_layer_candidates(36, 6_000, 6_000) == []
-      and _bench.gpu_layer_candidates(48, 10_000, 8_000) == [35, 41, 43]
-      and _bench.gpu_layer_candidates(0, 10, 5) == [])
+check("GPU layers start at Ollama's choice and step down 2, 4, 8... to none",
+      _bench.current_layers(36, 6_000, 6_000) == 37
+      and _bench.current_layers(48, 10_000, 8_000) == 39
+      and _bench.current_layers(0, 10, 5) is None
+      and _bench.layer_steps(20) == [20, 18, 16, 12, 4, 0]
+      and _bench.layer_steps(None) == [])
+
+_wrows = [
+    {"threads": 8, "ubatch": 512, "flash_attn": True, "ram_gb": None, "n_prompt": 0, "n_gen": 16, "tps": 0.20},
+    {"threads": 8, "ubatch": 512, "flash_attn": True, "ram_gb": 11.5, "n_prompt": 0, "n_gen": 16, "tps": 0.195},
+    {"threads": 8, "ubatch": 512, "flash_attn": True, "ram_gb": 7.5, "n_prompt": 0, "n_gen": 16, "tps": 0.12},
+]
+check("the writer gets the smallest RAM cap that still writes at full speed",
+      _bench.recommend_writer(_wrows) == {"threads": 8, "flash_attn": True, "ram_gb": 11.5},
+      f"got: {_bench.recommend_writer(_wrows)}")
+_wrows[1]["tps"] = 0.15
+check("no RAM cap is recommended when any cap slows the writer",
+      "ram_gb" not in _bench.recommend_writer(_wrows))
+
+# A whole model, stepped down with made-up speeds.
+_speeds = {
+    ("t", 16): 13.0, ("t", 12): 15.0, ("t", 8): 16.0, ("t", 6): 16.1, ("t", 4): 12.0,
+    ("g", 20): 16.0, ("g", 18): 15.8, ("g", 16): 12.0,
+}
+_reads = {1024: 200.0, 512: 195.0, 256: 150.0}
+_asked = []
+
+
+def _fake_bench(client, model, overrides, base):
+    _asked.append(dict(overrides))
+    if "num_batch" in overrides:
+        gen, read = 15.8, _reads[overrides["num_batch"]]
+    elif "num_gpu" in overrides:
+        gen, read = _speeds[("g", overrides["num_gpu"])], 180.0
+    else:
+        gen, read = _speeds[("t", overrides["num_thread"])], 180.0
+    return {"threads": overrides.get("num_thread"), "num_gpu": overrides.get("num_gpu"),
+            "num_batch": overrides.get("num_batch"), "gen_tps": gen, "prompt_tps": read}
+
+
+class _ChatOnly:
+    def chat(self, **kwargs):
+        return {}
+
+
+_real_bo, _real_ua, _real_ls = _bench.bench_ollama, _bench.unload_all, _bench.loaded_size
+_bench.bench_ollama = _fake_bench
+_bench.unload_all = lambda client: None
+_bench.loaded_size = lambda client, model: (100, 80)
+try:
+    _r = _bench.BenchmarkRunner()
+    _r.state = {"running": True, "step": "", "done": 0, "total": 0, "error": None}
+    _out = _r._bench_model(_ChatOnly(), "m", [16, 12, 8, 6, 4], lambda m: {}, lambda m: (24, 12.0))
+finally:
+    _bench.bench_ollama, _bench.unload_all, _bench.loaded_size = _real_bo, _real_ua, _real_ls
+check("a model is stepped down until it slows, keeping the lowest at full speed",
+      _out["recommended"] == {"threads": 6, "num_gpu": 18},
+      f"got: {_out['recommended']}")
+check("each step down stops at the first slowdown instead of trying everything",
+      [a.get("num_gpu") for a in _asked if "num_gpu" in a and "num_batch" not in a] == [20, 18, 16]
+      and _out["configs"][0]["stage"] == "threads"
+      and [a["num_batch"] for a in _asked if "num_batch" in a] == [1024, 512, 256]
+      and _asked[0] == {"num_thread": 16})
 
 _staged = [
     {"stage": "threads", "threads": 4, "num_gpu": None, "num_batch": None, "gen_tps": 15.0, "prompt_tps": 160.0},
@@ -5561,6 +5626,12 @@ check("Ollama settings are chosen stage by stage: threads, GPU layers, then batc
 _staged[5]["prompt_tps"] = 172.0
 check("the default batch wins a near-tie, so nothing changes for no real gain",
       _bench.recommend_ollama(_staged) == {"threads": 4, "num_gpu": 22})
+_slower_forced = [
+    {"stage": "threads", "threads": 6, "num_gpu": None, "num_batch": None, "gen_tps": 28.9, "prompt_tps": 498.0},
+    {"stage": "gpu", "threads": 6, "num_gpu": 11, "num_batch": None, "gen_tps": 22.0, "prompt_tps": 401.0},
+]
+check("Ollama's own GPU split stands when forcing a layer count is slower",
+      _bench.recommend_ollama(_slower_forced) == {"threads": 6})
 check("settings are described in words for the panel",
       _bench.describe({"threads": 4, "num_gpu": 22, "num_batch": 1024})
       == "4 threads, 22 GPU layers, batch 1024"
@@ -5673,6 +5744,44 @@ try:
             "W": {"kind": "llama.cpp", "configs": [], "recommended": {"threads": 16, "ubatch": 2048}},
         }}))
         _rl.save({**_rl.DEFAULTS, "cpu_threads": 12})
+        _real_layout = _webapp._model_layout
+        _real_writer = _webapp._ultra_writer
+        _webapp._model_layout = lambda name: (24, 12.0) if name == "qwen3:8b" else None
+        _webapp._ultra_writer = lambda: {"label": "W"}
+        _bench.RESULTS_FILE.write_text(_bjson.dumps({"run_at": "2026-10-19T15:00", "models": {
+            "qwen3:8b": {"kind": "ollama", "configs": [], "recommended": {"threads": 8, "num_gpu": 10}},
+            "W": {"kind": "llama.cpp", "configs": [], "recommended": {"threads": 6, "ram_gb": 7.5}},
+        }}))
+        try:
+            _bc.post("/benchmark/apply", json={"apply": True})
+            _set = _rl.load()
+        finally:
+            _webapp._model_layout, _webapp._ultra_writer = _real_layout, _real_writer
+            _bc.post("/benchmark/apply", json={"apply": False})
+        # 10 of 25 layers of a 12 GB model, plus the GPU overhead, rounded up.
+        _gpu_need = __import__("math").ceil((10 * 12.0 / 25 + _rl.GPU_OVERHEAD_GB) * 2) / 2
+        check("Apply also sets the GPU, cores and RAM sliders to what the settings need",
+              _set["vram_gb"] == _gpu_need and _set["cpu_cores"] == 8
+              and _set["cpu_threads"] == 8 and _set["ram_gb"] == 7.5, f"got: {_set}")
+        check("Undo puts every slider back", _rl.load()["cpu_threads"] == 12
+              and _rl.load()["vram_gb"] is None and _rl.load()["ram_gb"] is None)
+        _bench.RESULTS_FILE.write_text(_bjson.dumps({"run_at": "2026-10-19T15:00", "models": {
+            "qwen3:8b": {"kind": "ollama", "configs": [], "recommended": {"threads": 8, "num_gpu": 10}},
+            "gpt-oss:20b": {"kind": "ollama", "configs": [], "recommended": {"threads": 6}},
+        }}))
+        _webapp._model_layout = lambda name: (24, 12.0) if name == "qwen3:8b" else None
+        try:
+            _bc.post("/benchmark/apply", json={"apply": True})
+            _set = _rl.load()
+        finally:
+            _webapp._model_layout = _real_layout
+            _bc.post("/benchmark/apply", json={"apply": False})
+        check("the GPU slider is left alone when a model places its own layers",
+              _set["vram_gb"] is None and _set["cpu_threads"] == 8, f"got: {_set}")
+        _bench.RESULTS_FILE.write_text(_bjson.dumps({"run_at": "2026-10-19T15:00", "models": {
+            "qwen3:8b": {"kind": "ollama", "configs": [], "recommended": {"threads": 8}},
+            "W": {"kind": "llama.cpp", "configs": [], "recommended": {"threads": 16, "ubatch": 2048}},
+        }}))
         _applied = _bc.post("/benchmark/apply", json={"apply": True}).json()
         check("Apply uses every model's recommendation",
               _applied["applied"] == {"qwen3:8b": {"threads": 8}, "W": {"threads": 16, "ubatch": 2048}})
