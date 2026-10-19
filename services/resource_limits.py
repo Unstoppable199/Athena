@@ -92,6 +92,41 @@ def model_ram_budget_gb(hw: dict) -> float:
     return (hw.get("ram_gb") or 8.0) * RAM_SHARE_FOR_MODELS
 
 
+def gpu_layers(layers: int, size_gb: float, vram_gb=None, tuned=None, hw: dict = None):
+    """Layers of a model to keep on the GPU under a GPU memory cap and/or
+    a tuned layer count; None when neither applies.
+
+    Whatever the cap says, enough layers stay on the GPU that the rest
+    fits in RAM: a cap saved in a light mode can be far too low for a
+    heavier one, and a model that cannot load is worse than a cap that
+    is quietly exceeded.
+    """
+
+    per_layer = size_gb / (layers + 1)   # the output layer counts as one more
+    choices = []
+
+    if tuned is not None:
+        choices.append(int(tuned))
+    if vram_gb:
+        choices.append(int(max(vram_gb - GPU_OVERHEAD_GB, 0) / per_layer))
+
+    if not choices:
+        return None
+
+    on_gpu = min(choices)
+    spill = size_gb - model_ram_budget_gb(hw or hardware())
+    if spill > 0:
+        on_gpu = max(on_gpu, math.ceil(spill / per_layer))
+
+    return max(0, min(layers + 1, on_gpu))
+
+
+def full_gpu_gb(size_gb: float) -> float:
+    """The GPU memory cap that keeps every layer of a model on the GPU."""
+
+    return math.ceil((size_gb + GPU_OVERHEAD_GB) * 2) / 2
+
+
 def minimums(hw: dict = None, model_sizes_gb=()) -> dict:
     """The lowest caps that still work, for this machine and these models.
 

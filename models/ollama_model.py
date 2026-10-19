@@ -4,13 +4,12 @@ Ollama model wrapper.
 
 from ollama import Client, ResponseError
 import httpx
-import math
 import json
 import time
 from models.base import BaseModel
 import re
 from config import OLLAMA_TIMEOUT_SECONDS, RESPONSE_MAX_TOKENS
-from services import resource_limits, tuning
+from services import resource_limits, runner_limits, tuning
 from core.repetition import collapse_repeats
 
 
@@ -42,6 +41,13 @@ _OUT_OF_MEMORY = re.compile(
 )
 
 
+def _limit_runner():
+    try:
+        runner_limits.apply(resource_limits.load())
+    except Exception as error:
+        print(f"[LIMITS] could not limit Ollama's runner: {error}")
+
+
 def _call_ollama(model_name, options, **request):
     """One chat request, with resource failures turned into plain words."""
 
@@ -49,8 +55,13 @@ def _call_ollama(model_name, options, **request):
     client = _CAPPED_CLIENT if capped else _CLIENT
     seconds = _CAPPED_TIMEOUT_SECONDS if capped else OLLAMA_TIMEOUT_SECONDS
 
+    # Cores, RAM and priority go on Ollama's runner process, before the
+    # call for a model already loaded and after it for one just loaded.
+    _limit_runner()
     try:
-        return client.chat(model=model_name, options=options, **request)
+        response = client.chat(model=model_name, options=options, **request)
+        _limit_runner()
+        return response
 
     except ResponseError as error:
         if _OUT_OF_MEMORY.search(str(error)):
@@ -322,30 +333,10 @@ def _limit_options(model_name, use_tuning: bool = True) -> dict:
 
         if layout:
             layers, size_gb = layout
-            # The output layer counts as one more on top of the blocks.
-            per_layer = size_gb / (layers + 1)
-            choices = []
-
-            if tuned_layers is not None:
-                choices.append(int(tuned_layers))
-
-            if limits.get("vram_gb"):
-                room = max(limits["vram_gb"] - _GPU_OVERHEAD_GB, 0)
-                choices.append(int(room / per_layer))
-
-            on_gpu = min(choices)
-
-            # Whatever the cap says, keep enough layers on the GPU that
-            # the rest fits in RAM. A cap saved in a light mode can be
-            # far too low for a heavier one, and a model that cannot
-            # load is worse than a cap that is quietly exceeded.
-            spill = size_gb - resource_limits.model_ram_budget_gb(
-                resource_limits.hardware()
-            )
-            if spill > 0:
-                on_gpu = max(on_gpu, math.ceil(spill / per_layer))
-
-            options["num_gpu"] = max(0, min(layers + 1, on_gpu))
+            on_gpu = resource_limits.gpu_layers(layers, size_gb, limits.get("vram_gb"),
+                                                tuned_layers, resource_limits.hardware())
+            if on_gpu is not None:
+                options["num_gpu"] = on_gpu
 
     return options
 

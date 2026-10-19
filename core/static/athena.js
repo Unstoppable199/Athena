@@ -850,7 +850,9 @@
   function describeSettings(rec) {
     return [
       rec.threads ? rec.threads + " threads" : null,
-      rec.num_gpu !== undefined && rec.num_gpu !== null ? rec.num_gpu + " GPU layers" : null,
+      rec.vram_gb ? rec.vram_gb + " GB GPU"
+        : (rec.num_gpu !== undefined && rec.num_gpu !== null ? rec.num_gpu + " GPU layers" : null),
+      rec.cores ? rec.cores + " cores" : null,
       rec.num_batch ? "batch " + rec.num_batch : null,
       rec.ubatch ? "batch " + rec.ubatch : null,
       rec.flash_attn !== undefined ? "flash attention " + (rec.flash_attn ? "on" : "off") : null,
@@ -947,7 +949,9 @@
       const rec = settingsOf(mode.model);
       if (!rec) continue;
       if (rec.threads) (byThreads[rec.threads] = byThreads[rec.threads] || []).push(mode.label);
-      if (rec.num_gpu !== undefined && rec.num_gpu !== null) {
+      if (rec.vram_gb) {
+        gpuLayers.push(mode.label + " " + rec.vram_gb + " GB");
+      } else if (rec.num_gpu !== undefined && rec.num_gpu !== null) {
         gpuLayers.push(mode.label + " " + rec.num_gpu + " layers");
       }
     }

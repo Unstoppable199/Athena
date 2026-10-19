@@ -7,7 +7,6 @@ bound to 127.0.0.1, not exposed on the network.
 """
 
 import base64
-import math
 import subprocess
 import copy
 import re
@@ -34,7 +33,7 @@ from core.agent import (
     resolve_mode,
 )
 from models.ollama_model import USAGE, ModelResourceError, _model_layout, model_size_gb
-from services import benchmark, resource_limits, tuning
+from services import benchmark, resource_limits, runner_limits, tuning
 
 # Normally main.py has already done this, but this module is also a
 # direct entry point (`uvicorn core.web_app:app`), where redirected
@@ -571,16 +570,13 @@ def start_benchmark(request: BenchmarkRequest):
         _TURN.release()
         return {"ok": False, "error": "Wait for the current reply to finish."}
 
-    from models.ollama_model import NUM_CTX, _limit_options
+    from models.ollama_model import NUM_CTX
     from ollama import Client
 
     def base_options(model):
-        # The user's caps apply, so the numbers match real use; whatever
-        # is being measured is set per run, and a previously applied
-        # result is left out so it can't bias the new one.
-        options = {"num_ctx": NUM_CTX, **_limit_options(model, use_tuning=False)}
-        options.pop("num_thread", None)
-        return options
+        # Neither the user's caps nor an applied result: every resource
+        # starts at the most this machine has and is stepped down per run.
+        return {"num_ctx": NUM_CTX}
 
     def before_writer():
         # The writer needs the GPU and RAM to itself.
@@ -637,37 +633,31 @@ def _applied_limits(recommended: dict, floors: dict, mode=None) -> dict:
 
     hw = resource_limits.hardware()
     writer_label = (_ultra_writer() or {}).get("label")
-    writer = recommended.get(writer_label) or {}
+    ollama = {name: rec for name, rec in recommended.items() if name != writer_label}
     caps = {}
+
+    def most(values):
+        # A model with no recommendation for a limit needs all of it, and
+        # then no cap is set at all.
+        return max(values) if values and all(v is not None for v in values) else None
 
     threads = [r["threads"] for r in recommended.values() if r.get("threads")]
     if threads:
         caps["cpu_threads"] = max(max(threads), floors["cpu_threads"])
 
-    # A model left to place its own layers (forcing a count was slower)
-    # is taken to need the whole GPU: a cap would force a count on it.
-    needs = []
-    for name, rec in recommended.items():
-        if name == writer_label:
-            continue
-        layout = _model_layout(name) if rec.get("num_gpu") is not None else None
-        if not layout:
-            needs.append(math.inf)
-            continue
-        layers, size_gb = layout
-        needs.append(rec["num_gpu"] * size_gb / (layers + 1) + resource_limits.GPU_OVERHEAD_GB)
-    vram = hw.get("vram_gb")
-    if needs and vram and max(needs) < vram:
-        need = max(floors["vram_gb"], math.ceil(max(needs) * 2) / 2)
-        if need < vram:
-            caps["vram_gb"] = need
+    vram = most([rec.get("vram_gb") for rec in ollama.values()])
+    if vram is not None and hw.get("vram_gb") and vram < hw["vram_gb"]:
+        caps["vram_gb"] = max(vram, floors["vram_gb"])
 
-    if writer.get("threads"):
+    cores = most([rec.get("cores") for rec in recommended.values()])
+    if cores is not None:
         # Threads are kept within the cores, so the cores cap is never
         # below the threads cap.
-        caps["cpu_cores"] = max(writer["threads"], caps.get("cpu_threads", 0), floors["cpu_cores"])
-    if writer.get("ram_gb"):
-        caps["ram_gb"] = max(writer["ram_gb"], floors["ram_gb"])
+        caps["cpu_cores"] = max(cores, caps.get("cpu_threads", 0), floors["cpu_cores"])
+
+    ram = most([rec.get("ram_gb") for rec in recommended.values()])
+    if ram is not None:
+        caps["ram_gb"] = max(ram, floors["ram_gb"])
 
     return caps
 
@@ -743,6 +733,7 @@ def apply_benchmark(request: ApplyRequest):
     except ValueError as error:
         print(f"[BENCHMARK] could not set the sliders: {error}")
 
+    runner_limits.apply(resource_limits.load())
     return {**_benchmark_report(), "limits_report": _limits_report(),
             "reloading": _reload_changed(before)}
 
@@ -776,6 +767,7 @@ def set_limits(request: LimitsRequest):
     if composer is not None and composer.running:
         composer.apply_ram_cap(limits["ram_gb"])
 
+    runner_limits.apply(limits)
     return {**_limits_report(), "reloading": _reload_changed(before)}
 
 

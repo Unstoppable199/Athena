@@ -12,6 +12,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# Never pin or cap the user's real Ollama with test limits.
+from services import runner_limits as _runner_limits
+_runner_limits.ENABLED = False
+
 from core.conversation_state import ConversationState
 from core.router import resolve_pending_file_selection, is_active_file_request
 
@@ -5540,8 +5544,8 @@ _bench_json = _bjson.dumps([
 ])
 _rows = _bench.parse_llama_bench("build info...\n" + _bench_json)
 check("llama-bench JSON is read even after other output",
-      len(_rows) == 6 and _rows[4] == {"threads": 16, "ubatch": 512, "flash_attn": True, "ram_gb": None,
-                                       "n_prompt": 0, "n_gen": 16, "tps": 0.18})
+      len(_rows) == 6 and _rows[4] == {"threads": 16, "ubatch": 512, "flash_attn": True, "cores": None,
+                                       "ram_gb": None, "n_prompt": 0, "n_gen": 16, "tps": 0.18})
 # Writing chose flash attention on, so the batch comes from reading runs
 # with it on (2048 at 21 tok/s), not from the faster run with it off.
 check("the writer's threads and flash attention come from writing, its batch from reading",
@@ -5566,26 +5570,40 @@ check("the writer gets the smallest RAM cap that still writes at full speed",
 _wrows[1]["tps"] = 0.15
 check("no RAM cap is recommended when any cap slows the writer",
       "ram_gb" not in _bench.recommend_writer(_wrows))
+_wcores = [
+    {"threads": 8, "ubatch": 512, "flash_attn": True, "cores": None, "ram_gb": None, "n_prompt": 0, "n_gen": 16, "tps": 0.20},
+    {"threads": 8, "ubatch": 512, "flash_attn": True, "cores": 12, "ram_gb": None, "n_prompt": 0, "n_gen": 16, "tps": 0.199},
+    {"threads": 8, "ubatch": 512, "flash_attn": True, "cores": 8, "ram_gb": None, "n_prompt": 0, "n_gen": 16, "tps": 0.15},
+]
+check("the writer gets the fewest cores that still write at full speed",
+      _bench.recommend_writer(_wcores).get("cores") == 12)
 
 # A whole model, stepped down with made-up speeds.
-_speeds = {
-    ("t", 16): 13.0, ("t", 12): 15.0, ("t", 8): 16.0, ("t", 6): 16.1, ("t", 4): 12.0,
-    ("g", 20): 16.0, ("g", 18): 15.8, ("g", 16): 12.0,
-}
+_hw_fake = {"cpu_threads": 16, "cpu_physical": 8, "vram_gb": 8.0, "ram_gb": 64.0}
+_layers_at = lambda cap: _rl.gpu_layers(24, 12.0, cap, None, _hw_fake)
+_threads_speed = {16: 13.0, 12: 15.0, 8: 16.0, 6: 16.1, 4: 12.0}
+_cores_speed = {12: 16.0, 8: 15.9, 6: 12.0}
+_ram_speed = {48.0: 15.9, 32.0: 12.0, 16.0: 11.0}
 _reads = {1024: 200.0, 512: 195.0, 256: 150.0}
 _asked = []
 
 
-def _fake_bench(client, model, overrides, base):
-    _asked.append(dict(overrides))
-    if "num_batch" in overrides:
+def _fake_bench(client, model, overrides, base, runner=None):
+    _asked.append({**overrides, **(runner or {})})
+    read = 180.0
+    if runner and runner.get("ram_gb"):
+        gen = _ram_speed[runner["ram_gb"]]
+    elif runner and runner.get("cores"):
+        gen = _cores_speed[runner["cores"]]
+    elif "num_batch" in overrides:
         gen, read = 15.8, _reads[overrides["num_batch"]]
     elif "num_gpu" in overrides:
-        gen, read = _speeds[("g", overrides["num_gpu"])], 180.0
+        gen = 16.0 if overrides["num_gpu"] >= _layers_at(6.5) else 12.0
     else:
-        gen, read = _speeds[("t", overrides["num_thread"])], 180.0
+        gen = _threads_speed[overrides["num_thread"]]
     return {"threads": overrides.get("num_thread"), "num_gpu": overrides.get("num_gpu"),
-            "num_batch": overrides.get("num_batch"), "gen_tps": gen, "prompt_tps": read}
+            "num_batch": overrides.get("num_batch"), "cores": (runner or {}).get("cores"),
+            "ram_gb": (runner or {}).get("ram_gb"), "gen_tps": gen, "prompt_tps": read}
 
 
 class _ChatOnly:
@@ -5593,24 +5611,55 @@ class _ChatOnly:
         return {}
 
 
-_real_bo, _real_ua, _real_ls = _bench.bench_ollama, _bench.unload_all, _bench.loaded_size
+_real_bo, _real_sup = _bench.bench_ollama, _bench.runner_limits.supported
 _bench.bench_ollama = _fake_bench
-_bench.unload_all = lambda client: None
-_bench.loaded_size = lambda client, model: (100, 80)
+_bench.runner_limits.supported = lambda: True
 try:
     _r = _bench.BenchmarkRunner()
     _r.state = {"running": True, "step": "", "done": 0, "total": 0, "error": None}
-    _out = _r._bench_model(_ChatOnly(), "m", [16, 12, 8, 6, 4], lambda m: {}, lambda m: (24, 12.0))
+    _out = _r._bench_model(_ChatOnly(), "m", [16, 12, 8, 6, 4], lambda m: {},
+                           lambda m: (24, 12.0), _hw_fake)
 finally:
-    _bench.bench_ollama, _bench.unload_all, _bench.loaded_size = _real_bo, _real_ua, _real_ls
-check("a model is stepped down until it slows, keeping the lowest at full speed",
-      _out["recommended"] == {"threads": 6, "num_gpu": 18},
+    _bench.bench_ollama, _bench.runner_limits.supported = _real_bo, _real_sup
+check("each resource is stepped down until the model slows, keeping the lowest at full speed",
+      _out["recommended"] == {"threads": 6, "num_gpu": _layers_at(6.5), "vram_gb": 6.5,
+                              "cores": 8, "ram_gb": 48.0},
       f"got: {_out['recommended']}")
-check("each step down stops at the first slowdown instead of trying everything",
-      [a.get("num_gpu") for a in _asked if "num_gpu" in a and "num_batch" not in a] == [20, 18, 16]
-      and _out["configs"][0]["stage"] == "threads"
-      and [a["num_batch"] for a in _asked if "num_batch" in a] == [1024, 512, 256]
+check("each step down stops at the first slowdown that repeats, not trying everything",
+      [a["num_gpu"] for a in _asked if "num_gpu" in a and "num_batch" not in a
+       and "cores" not in a and "ram_gb" not in a][:3] == [_layers_at(7.5), _layers_at(6.5), _layers_at(5.5)]
+      and [a["num_batch"] for a in _asked if "num_batch" in a and "cores" not in a] == [1024, 512, 256, 256]
+      # 8 at the end: the RAM stage's own run without a cap, on 8 cores.
+      and [a["cores"] for a in _asked if "cores" in a and "ram_gb" not in a] == [12, 8, 6, 6, 8]
+      and [a["ram_gb"] for a in _asked if "ram_gb" in a] == [48.0, 32.0, 32.0]
       and _asked[0] == {"num_thread": 16})
+_flaky = {"left": 1}
+
+
+def _flaky_bench(client, model, overrides, base, runner=None):
+    # 8 threads is slow once, then as fast as the rest.
+    slow = overrides.get("num_thread") == 8 and "num_gpu" not in overrides and _flaky["left"]
+    if slow:
+        _flaky["left"] -= 1
+    return {"threads": overrides.get("num_thread"), "num_gpu": overrides.get("num_gpu"),
+            "num_batch": overrides.get("num_batch"), "cores": None, "ram_gb": None,
+            "gen_tps": 10.0 if slow else 16.0, "prompt_tps": 100.0}
+
+
+_bench.bench_ollama = _flaky_bench
+try:
+    _r = _bench.BenchmarkRunner()
+    _r.state = {"running": True, "step": "", "done": 0, "total": 0, "error": None}
+    _flaky_out = _r._bench_model(_ChatOnly(), "m", [16, 12, 8, 6, 4], lambda m: {},
+                                 lambda m: None, {})
+finally:
+    _bench.bench_ollama = _real_bo
+check("a single slow run is measured again rather than ending the step down",
+      _flaky_out["recommended"]["threads"] == 4, f"got: {_flaky_out['recommended']}")
+check("GPU memory steps go 1 GB at a time from what fits, never the whole card",
+      _bench.vram_steps(12.0, 8.0)[0] == 7.5 and _bench.vram_steps(12.0, 8.0)[1] == 6.5
+      and _bench.vram_steps(None, 8.0) == []
+      and _bench.core_steps(_hw_fake, 6) == [12, 8, 6])
 
 _staged = [
     {"stage": "threads", "threads": 4, "num_gpu": None, "num_batch": None, "gen_tps": 15.0, "prompt_tps": 160.0},
@@ -5751,8 +5800,10 @@ try:
         _webapp._model_layout = lambda name: (24, 12.0) if name == "qwen3:8b" else None
         _webapp._ultra_writer = lambda: {"label": "W"}
         _bench.RESULTS_FILE.write_text(_bjson.dumps({"run_at": "2026-10-19T15:00", "models": {
-            "qwen3:8b": {"kind": "ollama", "configs": [], "recommended": {"threads": 8, "num_gpu": 10}},
-            "W": {"kind": "llama.cpp", "configs": [], "recommended": {"threads": 6, "ram_gb": 7.5}},
+            "qwen3:8b": {"kind": "ollama", "configs": [], "recommended": {
+                "threads": 8, "num_gpu": 10, "vram_gb": 6.0, "cores": 8, "ram_gb": 9.0}},
+            "W": {"kind": "llama.cpp", "configs": [], "recommended": {
+                "threads": 6, "cores": 6, "ram_gb": 7.5}},
         }}))
         try:
             _bc.post("/benchmark/apply", json={"apply": True})
@@ -5760,11 +5811,9 @@ try:
         finally:
             _webapp._model_layout, _webapp._ultra_writer = _real_layout, _real_writer
             _bc.post("/benchmark/apply", json={"apply": False})
-        # 10 of 25 layers of a 12 GB model, plus the GPU overhead, rounded up.
-        _gpu_need = __import__("math").ceil((10 * 12.0 / 25 + _rl.GPU_OVERHEAD_GB) * 2) / 2
-        check("Apply also sets the GPU, cores and RAM sliders to what the settings need",
-              _set["vram_gb"] == _gpu_need and _set["cpu_cores"] == 8
-              and _set["cpu_threads"] == 8 and _set["ram_gb"] == 7.5, f"got: {_set}")
+        check("Apply sets the GPU, threads, cores and RAM sliders to the most any model needs",
+              _set["vram_gb"] == 6.0 and _set["cpu_cores"] == 8
+              and _set["cpu_threads"] == 8 and _set["ram_gb"] == 9.0, f"got: {_set}")
         check("Undo puts every slider back", _rl.load()["cpu_threads"] == 12
               and _rl.load()["vram_gb"] is None and _rl.load()["ram_gb"] is None)
         _bench.RESULTS_FILE.write_text(_bjson.dumps({"run_at": "2026-10-19T15:00", "models": {
@@ -5880,7 +5929,7 @@ _webapp.MODES.update({
     "probe-light": {"label": "Light", "planner": "small", "response": "small",
                     "vision": "small", "code": "small"},
     "probe-heavy": {"label": "Heavy", "planner": "big", "response": "big",
-                    "vision": "small", "code": "big", "composer": "Writer"},
+                    "vision": "big", "code": "big", "composer": "Writer"},
 })
 _real_hw6, _real_current6, _real_lfile6 = _rl.hardware, _rl._current, _rl.LIMITS_FILE
 _real_tfile6, _real_rfile6 = _tuning.TUNING_FILE, _bench.RESULTS_FILE
@@ -5898,8 +5947,8 @@ try:
     _rl.save({**_rl.DEFAULTS, "cpu_threads": 16})
     _bench.RESULTS_FILE.write_text(_bjson.dumps({"models": {
         "small": {"kind": "ollama", "configs": [], "recommended": {"threads": 4}},
-        "big": {"kind": "ollama", "configs": [], "recommended": {"threads": 6}},
-        "Writer": {"kind": "llama.cpp", "configs": [], "recommended": {"threads": 8}},
+        "big": {"kind": "ollama", "configs": [], "recommended": {"threads": 6, "cores": 6}},
+        "Writer": {"kind": "llama.cpp", "configs": [], "recommended": {"threads": 8, "cores": 8}},
     }}))
     _floors6 = _rl.minimums(_rl.hardware(), [])
     _light = _webapp._applied_limits(_webapp._recommended(), _floors6, "probe-light")
