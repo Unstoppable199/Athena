@@ -7,6 +7,7 @@ bound to 127.0.0.1, not exposed on the network.
 """
 
 import base64
+import subprocess
 import copy
 import re
 import sys
@@ -23,14 +24,16 @@ from pydantic import BaseModel, Field
 
 import time
 
-from config import ATHENA_HOST, ATHENA_PORT
+from config import (
+    ATHENA_HOST, ATHENA_PORT, ULTRA_MODEL_LABEL, ULTRA_MODEL_PATH, ULTRA_SERVER_EXE,
+)
 from core import __version__
 from core.agent import (
     Agent, PROGRESS, RESPONSE_MODEL, MODES, RETIRED_MODES, Stopped,
     resolve_mode,
 )
 from models.ollama_model import USAGE, ModelResourceError, model_size_gb
-from services import resource_limits
+from services import benchmark, resource_limits, tuning
 
 # Normally main.py has already done this, but this module is also a
 # direct entry point (`uvicorn core.web_app:app`), where redirected
@@ -194,6 +197,10 @@ _MAINTENANCE_WAIT_SECONDS = 180
 
 
 def _acquire_turn() -> bool:
+    # A benchmark holds the lock for minutes; waiting would only delay
+    # the explanation.
+    if benchmark.RUNNER.running:
+        return False
     if _TURN.acquire(timeout=_TURN_WAIT_SECONDS):
         return True
     return _MAINTAINING.is_set() and _TURN.acquire(timeout=_MAINTENANCE_WAIT_SECONDS)
@@ -202,6 +209,14 @@ def _acquire_turn() -> bool:
 def _busy_reply(action: str) -> "ChatResponse":
     # error=True: it is not an answer, and shown as one it got a chime
     # and a redo button - and redo then took back the previous answer.
+    if benchmark.RUNNER.running:
+        return ChatResponse(
+            response=(
+                "A benchmark is running, so Athena can't answer until it finishes. "
+                "Limits -> Benchmark shows its progress and can stop it."
+            ),
+            error=True,
+        )
     return ChatResponse(
         response=f"Athena is still finishing the previous reply. Give it a moment and {action}.",
         error=True,
@@ -433,6 +448,141 @@ def _limits_report() -> dict:
         # llama.cpp build lacks, or a RAM cap Windows refused.
         "notes": list(getattr(composer, "limit_notes", []) or []),
     }
+
+
+# ----------------------------------------------------------------
+# Benchmark
+# ----------------------------------------------------------------
+
+class BenchmarkRequest(BaseModel):
+    include_writer: bool = False
+
+
+class ApplyRequest(BaseModel):
+    apply: bool = True
+
+
+def _benchmark_models() -> list:
+    """Every installed Ollama model that one of the modes uses."""
+
+    wanted = {
+        config[role] for config in MODES.values()
+        for role in ("planner", "response", "vision", "code") if config.get(role)
+    }
+
+    try:
+        from models.ollama_model import _CLIENT
+        installed = set()
+        for model in _CLIENT.list().get("models") or []:
+            name = model.get("model") or ""
+            installed.add(name)
+            if name.endswith(":latest"):
+                installed.add(name[: -len(":latest")])
+    except Exception:
+        return sorted(wanted)
+
+    return sorted(name for name in wanted if name in installed)
+
+
+def _ultra_writer():
+    if "ultra" not in MODES or not ULTRA_MODEL_PATH:
+        return None
+    return {"exe": ULTRA_SERVER_EXE, "model_path": ULTRA_MODEL_PATH, "label": ULTRA_MODEL_LABEL}
+
+
+def _benchmark_report() -> dict:
+    return {
+        "ok": True,
+        **benchmark.RUNNER.state,
+        "results": benchmark.load_results(),
+        "applied": tuning.load(),
+        "writer": (_ultra_writer() or {}).get("label"),
+        "models": _benchmark_models(),
+    }
+
+
+@app.get("/benchmark")
+def get_benchmark():
+    """Progress of a running benchmark, and the last results."""
+
+    return _benchmark_report()
+
+
+@app.post("/benchmark")
+def start_benchmark(request: BenchmarkRequest):
+    """Measure every mode's models (and optionally Ultra's writer).
+
+    Holds the turn lock for the whole run: a reply running at the same
+    time would compete for the GPU and spoil both.
+    """
+
+    if not _try_turn_lock():
+        return {"ok": False, "error": "Wait for the current reply to finish."}
+
+    if PROGRESS.busy:
+        _TURN.release()
+        return {"ok": False, "error": "Wait for the current reply to finish."}
+
+    from models.ollama_model import NUM_CTX, _limit_options
+    from ollama import Client
+
+    def base_options(model):
+        # The user's GPU cap applies, so the numbers match real use; the
+        # thread count is what is being measured.
+        options = {"num_ctx": NUM_CTX, **_limit_options(model)}
+        options.pop("num_thread", None)
+        return options
+
+    def before_writer():
+        # The writer needs the GPU and RAM to itself.
+        for name in getattr(agent, "models_in_use", lambda: set())():
+            try:
+                subprocess.run(["ollama", "stop", name], check=False)
+            except Exception:
+                pass
+        composer = getattr(agent, "composer_model", None)
+        if composer is not None:
+            composer.stop()
+
+    started = benchmark.RUNNER.start(
+        models=_benchmark_models(),
+        hardware=resource_limits.hardware(),
+        include_writer=request.include_writer,
+        writer=_ultra_writer(),
+        ollama_client=Client(timeout=900),
+        base_options=base_options,
+        before_writer=before_writer,
+        release=_TURN.release,
+    )
+
+    if not started:
+        _TURN.release()
+        return {"ok": False, "error": "A benchmark is already running."}
+
+    return _benchmark_report()
+
+
+@app.post("/benchmark/stop")
+def stop_benchmark():
+    benchmark.RUNNER.stop()
+    return _benchmark_report()
+
+
+@app.post("/benchmark/apply")
+def apply_benchmark(request: ApplyRequest):
+    """Use (or stop using) the benchmark's recommended settings."""
+
+    if request.apply:
+        results = benchmark.load_results().get("models") or {}
+        tuning.save({
+            name: data["recommended"]
+            for name, data in results.items()
+            if isinstance(data, dict) and data.get("recommended")
+        })
+    else:
+        tuning.clear()
+
+    return _benchmark_report()
 
 
 @app.get("/limits")

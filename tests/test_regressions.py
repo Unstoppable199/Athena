@@ -5503,6 +5503,139 @@ check("quoted paths in the llama.cpp arguments reach it without the quotes",
 
 
 # ----------------------------------------------------------------
+# Benchmark and applied tuning
+# ----------------------------------------------------------------
+print("\n--- benchmark ---")
+
+import json as _bjson
+import tempfile as _btf
+from services import benchmark as _bench, tuning as _tuning
+
+check("thread counts tried: half the cores, one per core, every thread",
+      _bench.thread_candidates({"cpu_threads": 16, "cpu_physical": 8}) == [4, 8, 16]
+      and _bench.thread_candidates({"cpu_threads": 4, "cpu_physical": 4}) == [2, 4]
+      and _bench.thread_candidates({"cpu_threads": 1}) == [1])
+
+_configs = [{"threads": 4, "gen_tps": 20.0}, {"threads": 8, "gen_tps": 30.0},
+            {"threads": 16, "gen_tps": 31.0}]
+check("near-ties go to fewer threads, leaving the CPU to the user",
+      _bench.pick_best(_configs, "gen_tps")["threads"] == 8
+      and _bench.pick_best([{"threads": 8, "gen_tps": 10.0}, {"threads": 16, "gen_tps": 20.0}],
+                           "gen_tps")["threads"] == 16
+      and _bench.pick_best([{"threads": 8, "gen_tps": None}], "gen_tps") is None)
+
+_bench_json = _bjson.dumps([
+    {"n_threads": 8, "n_ubatch": 512, "n_prompt": 2048, "n_gen": 0, "avg_ts": 9.0},
+    {"n_threads": 8, "n_ubatch": 2048, "n_prompt": 2048, "n_gen": 0, "avg_ts": 21.0},
+    {"n_threads": 16, "n_ubatch": 2048, "n_prompt": 2048, "n_gen": 0, "avg_ts": 20.5},
+    {"n_threads": 8, "n_ubatch": 512, "n_prompt": 0, "n_gen": 16, "avg_ts": 0.12},
+    {"n_threads": 16, "n_ubatch": 512, "n_prompt": 0, "n_gen": 16, "avg_ts": 0.18},
+])
+_rows = _bench.parse_llama_bench("build info...\n" + _bench_json)
+check("llama-bench JSON is read even after other output",
+      len(_rows) == 5 and _rows[4] == {"threads": 16, "ubatch": 512, "n_prompt": 0,
+                                       "n_gen": 16, "tps": 0.18})
+check("the writer's threads come from writing speed, its batch from reading speed",
+      _bench.recommend_writer(_rows) == {"threads": 16, "ubatch": 2048})
+check("garbage from llama-bench gives no rows, not a crash",
+      _bench.parse_llama_bench("error: model not found") == [])
+
+_cmd = _bench.writer_command(r"C:\llama.cpp\llama-server.exe", r"C:\m\x.gguf", [8, 16], [512, 2048])
+check("the writer is benchmarked the way it is served",
+      _cmd[0].endswith("llama-bench.exe") and "exps=CPU" in _cmd and "8,16" in _cmd
+      and "512,2048" in _cmd and _cmd[_cmd.index("-b") + 1] == "2048")
+
+# Applied tuning, always inside the caps.
+_tune_dir = Path(_btf.mkdtemp())
+_real_tfile, _real_rfile = _tuning.TUNING_FILE, _bench.RESULTS_FILE
+_real_hw3, _real_current3 = _rl.hardware, _rl._current
+_tuning.TUNING_FILE = _tune_dir / "tuning.json"
+_bench.RESULTS_FILE = _tune_dir / "benchmark.json"
+_tuning._cache = None
+_rl.hardware = lambda: {"cpu_threads": 16, "ram_gb": 15.3, "vram_gb": 8.0, "gpu": "Test"}
+try:
+    _rl._current = dict(_rl.DEFAULTS)
+    check("nothing is tuned until Apply", _om._limit_options("probe-tuned") == {})
+
+    _tuning.save({"probe-tuned": {"threads": 8}, "Writer-X": {"threads": 16, "ubatch": 2048}})
+    check("an applied thread count reaches Ollama", _om._limit_options("probe-tuned") == {"num_thread": 8})
+
+    _rl._current = {**_rl.DEFAULTS, "cpu_threads": 4}
+    check("an applied thread count never goes past the cap",
+          _om._limit_options("probe-tuned") == {"num_thread": 4})
+
+    _wargs, _ = _rl.llama_server_args({**_rl.DEFAULTS, "cpu_threads": 12},
+                                      hw={"cpu_threads": 16}, free_vram=8.0,
+                                      tuned=_tuning.for_model("Writer-X"))
+    check("the writer gets its applied batch size, and threads within the cap",
+          " ".join(_wargs) == "-t 12 -tb 12 -ub 2048 -b 2048", f"got: {_wargs}")
+
+    # Endpoints, with a runner that records instead of measuring.
+    class _FakeRunner:
+        def __init__(self):
+            self.state = {"running": False, "step": "", "done": 0, "total": 0,
+                          "error": None, "started_at": None}
+            self.started = None
+
+        @property
+        def running(self):
+            return self.state["running"]
+
+        def start(self, **kwargs):
+            self.started = kwargs
+            self.state["running"] = True
+            return True
+
+        def stop(self):
+            self.state["running"] = False
+
+    _real_runner = _bench.RUNNER
+    _bench.RUNNER = _FakeRunner()
+    _real_agent4 = _webapp.agent
+    _webapp.agent = _RetryAgent()
+    try:
+        _bc = _TestClient(_webapp.app)
+
+        _webapp._TURN.acquire()
+        try:
+            _refused = _bc.post("/benchmark", json={}).json()
+        finally:
+            _webapp._TURN.release()
+        check("a benchmark won't start during a reply", _refused["ok"] is False)
+
+        _started = _bc.post("/benchmark", json={"include_writer": True}).json()
+        check("a benchmark starts, holding Athena for its whole run",
+              _started["ok"] and _bench.RUNNER.started["include_writer"] is True
+              and not _webapp._TURN.acquire(blocking=False))
+
+        _blocked = _bc.post("/chat", json={"message": "hi"}).json()
+        check("messages during a benchmark get a clear reply instead of waiting",
+              _blocked["error"] and "benchmark is running" in _blocked["response"].lower())
+
+        _bc.post("/benchmark/stop")
+        _bench.RUNNER.started["release"]()
+
+        _bench.RESULTS_FILE.write_text(_bjson.dumps({"run_at": "2026-10-19T15:00", "models": {
+            "qwen3:8b": {"kind": "ollama", "configs": [], "recommended": {"threads": 8}},
+            "W": {"kind": "llama.cpp", "configs": [], "recommended": {"threads": 16, "ubatch": 2048}},
+        }}))
+        _applied = _bc.post("/benchmark/apply", json={"apply": True}).json()
+        check("Apply uses every model's recommendation",
+              _applied["applied"] == {"qwen3:8b": {"threads": 8}, "W": {"threads": 16, "ubatch": 2048}})
+        _undone = _bc.post("/benchmark/apply", json={"apply": False}).json()
+        check("Undo goes back to the defaults", _undone["applied"] == {} and _tuning.load() == {})
+        check("results stay available after Undo", "qwen3:8b" in _undone["results"]["models"])
+    finally:
+        _bench.RUNNER = _real_runner
+        _webapp.agent = _real_agent4
+finally:
+    _tuning.TUNING_FILE, _bench.RESULTS_FILE = _real_tfile, _real_rfile
+    _tuning._cache = None
+    _rl.hardware, _rl._current = _real_hw3, _real_current3
+    _shutil.rmtree(_tune_dir, ignore_errors=True)
+
+
+# ----------------------------------------------------------------
 print("\n" + "=" * 55)
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

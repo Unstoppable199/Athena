@@ -10,7 +10,7 @@ import time
 from models.base import BaseModel
 import re
 from config import OLLAMA_TIMEOUT_SECONDS, RESPONSE_MAX_TOKENS
-from services import resource_limits
+from services import resource_limits, tuning
 from core.repetition import collapse_repeats
 
 
@@ -295,8 +295,13 @@ def _limit_options(model_name) -> dict:
 
     options = {}
 
-    if limits.get("cpu_threads"):
-        options["num_thread"] = int(limits["cpu_threads"])
+    # The benchmark's fastest thread count for this model, if the user
+    # applied it - never beyond their CPU thread cap.
+    tuned = tuning.for_model(model_name).get("threads")
+    cap = limits.get("cpu_threads")
+
+    if tuned or cap:
+        options["num_thread"] = int(min(t for t in (tuned, cap) if t))
 
     if limits.get("vram_gb"):
         layout = _model_layout(model_name)

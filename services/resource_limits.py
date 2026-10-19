@@ -255,7 +255,7 @@ def supported_flags(exe: str):
 
 
 def llama_server_args(limits: dict, base_args: str = "", hw: dict = None,
-                      supported=None, free_vram=None) -> tuple:
+                      supported=None, free_vram=None, tuned: dict = None) -> tuple:
     """Flags for llama-server, and notes on anything that was dropped.
 
     Returns (args, notes).
@@ -288,9 +288,17 @@ def llama_server_args(limits: dict, base_args: str = "", hw: dict = None,
                     "it to honour the GPU cap."
                 )
 
-    if limits.get("cpu_threads"):
-        threads = str(int(limits["cpu_threads"]))
+    # Benchmark settings the user applied, inside their caps.
+    tuned = tuned or {}
+    thread_count = [t for t in (tuned.get("threads"), limits.get("cpu_threads")) if t]
+
+    if thread_count:
+        threads = str(int(min(thread_count)))
         wanted += [("-t", [threads]), ("-tb", [threads])]
+
+    if tuned.get("ubatch"):
+        batch = str(int(tuned["ubatch"]))
+        wanted += [("-ub", [batch]), ("-b", [batch])]
 
     if limits.get("cpu_cores"):
         span = f"0-{int(limits['cpu_cores']) - 1}"

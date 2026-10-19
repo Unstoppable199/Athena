@@ -33,7 +33,7 @@ from config import (
 )
 from models.base import BaseModel
 from models.ollama_model import USAGE
-from services import resource_limits
+from services import resource_limits, tuning
 
 
 # Loading only copies the attention and shared weights to the GPU; the
@@ -86,6 +86,7 @@ class LlamaCppModel(BaseModel):
             limits if limits is not None else resource_limits.load(),
             base_args=self.extra_args,
             supported=resource_limits.supported_flags(self.exe),
+            tuned=tuning.for_model(self.label),
         )
 
         for note in self.limit_notes:

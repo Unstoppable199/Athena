@@ -383,6 +383,57 @@ def _total_ram_gb():
         return None
 
 
+def _physical_cores():
+    """Physical CPU cores (not threads), or None if they can't be read.
+
+    llama.cpp's CPU work is often fastest with one thread per physical
+    core, so the benchmark tries that count as well as every thread.
+    """
+
+    try:
+        if sys.platform == "win32":
+            from ctypes import wintypes
+
+            class ProcessorInfo(ctypes.Structure):
+                # SYSTEM_LOGICAL_PROCESSOR_INFORMATION: the union holds a
+                # ULONGLONG, so it is 8-byte aligned (32 bytes on x64).
+                _fields_ = [
+                    ("ProcessorMask", ctypes.c_size_t),
+                    ("Relationship", ctypes.c_int),
+                    ("Union", ctypes.c_ulonglong * 2),
+                ]
+
+            kernel32 = ctypes.windll.kernel32
+            size = wintypes.DWORD(0)
+            kernel32.GetLogicalProcessorInformation(None, ctypes.byref(size))
+            count = size.value // ctypes.sizeof(ProcessorInfo)
+            buffer = (ProcessorInfo * count)()
+
+            if not kernel32.GetLogicalProcessorInformation(buffer, ctypes.byref(size)):
+                return None
+
+            # Relationship 0 is RelationProcessorCore: one entry per core.
+            return sum(1 for entry in buffer if entry.Relationship == 0) or None
+
+        if sys.platform == "darwin":
+            return int(_run(["sysctl", "-n", "hw.physicalcpu"]).strip()) or None
+
+        cores = set()
+        physical = core = None
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            key, _, value = line.partition(":")
+            key = key.strip()
+            if key == "physical id":
+                physical = value.strip()
+            elif key == "core id":
+                core = value.strip()
+                cores.add((physical, core))
+        return len(cores) or None
+
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def _cpu_name():
     try:
         if sys.platform == "win32":
@@ -422,6 +473,7 @@ def hardware() -> dict:
     return {
         "cpu": _cpu_name(),
         "cpu_threads": os.cpu_count() or 1,
+        "cpu_physical": _physical_cores(),
         "ram_gb": ram,
         "gpus": gpus,
         # The one a model would use, kept flat for the limits.

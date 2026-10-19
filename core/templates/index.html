@@ -412,6 +412,47 @@
 
   .limit-tip[hidden] { display: none; }
 
+  /* The benchmark's finding, under the setting it is about. */
+  .limit-reco {
+    margin: -8px 0 0 28px;
+    color: var(--accent);
+    font-size: 16px;
+    line-height: 1.45;
+  }
+
+  .limit-reco[hidden] { display: none; }
+
+  .bench-results {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    gap: 6px 18px;
+    font-size: 16px;
+    color: var(--muted);
+  }
+
+  .bench-results:empty { display: none; }
+
+  .bench-results .bench-head {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .bench-results .bench-model { color: var(--text); overflow-wrap: anywhere; }
+  .bench-results .bench-num { text-align: right; font-family: var(--font-mono); white-space: nowrap; }
+  .bench-results .bench-when { grid-column: 1 / -1; font-size: 14px; }
+
+  .bench-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  #bench-status { color: var(--muted); font-size: 16px; margin-right: auto; }
+
   .limit-row input[type="range"] { width: 100%; accent-color: var(--accent); }
   .limit-row input[type="range"]:disabled { opacity: 0.35; }
   .limit-row input[type="checkbox"], .limit-toggle input {
@@ -1847,6 +1888,9 @@
         How many CPU threads the models compute with. Fewer leaves more for
         other apps, but answers take longer.
       </p>
+      <!-- What the last benchmark found, kept in view whenever there is a
+           result: the cap above still decides the most any model uses. -->
+      <p class="limit-reco" id="reco-threads" hidden></p>
 
       <div class="limit-row" data-limit="cpu_cores" data-unit="cores" data-min="1" data-step="1">
         <div class="limit-name">
@@ -1902,6 +1946,28 @@
         reads the prompt, expert weights are streamed to the GPU, which is
         faster when there's a lot of evidence to read.
       </p>
+
+      <div class="limit-name">
+        <span class="limits-section">Benchmark</span>
+        <button class="info-btn" type="button" aria-controls="tip-bench"
+                aria-expanded="false" aria-label="About the benchmark">i</button>
+      </div>
+      <p class="limit-tip" id="tip-bench" hidden>
+        Measures how fast each model writes and reads on this PC at different
+        thread counts - and, for Ultra's writer, batch sizes - and recommends
+        the fastest. Nothing changes until you press Apply, and applied
+        settings never go past your caps above. Athena can't answer while it
+        runs; the models take a few minutes, Ultra's writer 20-40 more.
+      </p>
+      <div class="bench-results" id="bench-results"></div>
+      <label class="limit-toggle" id="bench-writer-row" hidden>
+        <input type="checkbox" id="bench-writer"> Include Ultra's writer (20-40 minutes)
+      </label>
+      <div class="bench-actions">
+        <span id="bench-status" role="status"></span>
+        <button class="text-btn" id="bench-apply" type="button" hidden>Apply</button>
+        <button class="text-btn" id="bench-run" type="button">Run benchmark</button>
+      </div>
 
       <p class="limits-notes" id="limits-notes" hidden></p>
 

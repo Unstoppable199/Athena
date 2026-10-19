@@ -815,7 +815,146 @@
     } catch (err) {
       limitsStatus.textContent = "Couldn't reach Athena.";
     }
+    loadBenchmark();
   }
+
+  /* ---------------------------------------------------------------
+     Benchmark.
+
+     Results stay on show every time the panel opens; nothing is used
+     until Apply is pressed. While a run is going the panel polls for
+     progress, and the run button becomes Stop.
+     --------------------------------------------------------------- */
+
+  const benchResults = document.getElementById("bench-results");
+  const benchStatus = document.getElementById("bench-status");
+  const benchRun = document.getElementById("bench-run");
+  const benchApply = document.getElementById("bench-apply");
+  const benchWriter = document.getElementById("bench-writer");
+  const benchWriterRow = document.getElementById("bench-writer-row");
+  const recoThreads = document.getElementById("reco-threads");
+  let benchPoll = null;
+  let benchRunning = false;
+
+  function benchCell(text, className) {
+    const span = document.createElement("span");
+    span.className = className;
+    span.textContent = text;
+    return span;
+  }
+
+  function fmtRate(value) {
+    if (!value) return "-";
+    return value >= 10 ? value.toFixed(0) + " tok/s" : value.toFixed(2) + " tok/s";
+  }
+
+  function renderBenchmark(data) {
+    benchRunning = Boolean(data.running);
+    const models = (data.results && data.results.models) || {};
+    const applied = data.applied || {};
+    const names = Object.keys(models);
+
+    benchResults.innerHTML = "";
+
+    if (names.length) {
+      ["Model", "Best setting", "Writing"].forEach((h) =>
+        benchResults.appendChild(benchCell(h, "bench-head" + (h === "Model" ? "" : " bench-num"))));
+
+      for (const name of names) {
+        const entry = models[name];
+        const rec = entry.recommended || {};
+        const configs = entry.configs || [];
+        const best = configs.find((c) => c.threads === rec.threads && (c.gen_tps || (c.n_gen && !c.n_prompt)));
+        const speed = best ? (best.gen_tps || best.tps) : null;
+        const setting = [
+          rec.threads ? rec.threads + " threads" : null,
+          rec.ubatch ? "batch " + rec.ubatch : null,
+        ].filter(Boolean).join(", ") || "-";
+        const isApplied = applied[name] && JSON.stringify(applied[name]) === JSON.stringify(rec);
+
+        benchResults.appendChild(benchCell(name + (isApplied ? "  (applied)" : ""), "bench-model"));
+        benchResults.appendChild(benchCell(setting, "bench-num"));
+        benchResults.appendChild(benchCell(fmtRate(speed), "bench-num"));
+      }
+
+      if (data.results.run_at) {
+        benchResults.appendChild(benchCell(
+          "Measured " + data.results.run_at.replace("T", " at "), "bench-when"));
+      }
+    }
+
+    /* Under CPU threads: models grouped by their fastest count. */
+    const byThreads = {};
+    for (const name of names) {
+      const t = (models[name].recommended || {}).threads;
+      if (t) (byThreads[t] = byThreads[t] || []).push(name);
+    }
+    const groups = Object.keys(byThreads).sort((a, b) => a - b)
+      .map((t) => t + " for " + byThreads[t].join(", "));
+    recoThreads.hidden = groups.length === 0;
+    recoThreads.textContent = groups.length ? "Fastest on this PC: " + groups.join("; ") + "." : "";
+
+    const anyApplied = Object.keys(applied).length > 0;
+    benchApply.hidden = names.length === 0 || benchRunning;
+    benchApply.textContent = anyApplied ? "Undo" : "Apply";
+    benchApply.title = anyApplied
+      ? "Go back to the default settings"
+      : "Use each model's recommended settings (always within your caps)";
+
+    benchWriterRow.hidden = !data.writer || benchRunning;
+    benchRun.textContent = benchRunning ? "Stop" : "Run benchmark";
+
+    if (benchRunning) {
+      benchStatus.textContent = data.step + " (" + data.done + " of " + data.total + ")";
+    } else if (data.error) {
+      benchStatus.textContent = "Benchmark failed: " + data.error;
+    } else if (data.step === "Stopped") {
+      benchStatus.textContent = "Benchmark stopped.";
+    } else {
+      benchStatus.textContent = anyApplied ? "Recommended settings are in use." : "";
+    }
+
+    clearInterval(benchPoll);
+    benchPoll = benchRunning ? setInterval(loadBenchmark, 2000) : null;
+  }
+
+  async function loadBenchmark() {
+    try {
+      renderBenchmark(await (await fetch("/benchmark")).json());
+    } catch (err) {
+      /* The rest of the panel still works without it. */
+    }
+  }
+
+  async function postBenchmark(path, body) {
+    try {
+      const res = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      const data = await res.json();
+      if (data.ok === false) {
+        benchStatus.textContent = data.error || "That didn't work.";
+        return;
+      }
+      renderBenchmark(data);
+    } catch (err) {
+      benchStatus.textContent = "Couldn't reach Athena.";
+    }
+  }
+
+  benchRun.addEventListener("click", () => {
+    if (benchRunning) {
+      postBenchmark("/benchmark/stop");
+    } else {
+      postBenchmark("/benchmark", { include_writer: benchWriter.checked });
+    }
+  });
+
+  benchApply.addEventListener("click", () => {
+    postBenchmark("/benchmark/apply", { apply: benchApply.textContent === "Apply" });
+  });
 
   async function saveLimits() {
     const body = { low_priority: lowPriorityBox.checked };
