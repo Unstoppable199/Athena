@@ -4702,21 +4702,20 @@ check("a pinned -ngl is reported, since --fit cannot lower it",
       f"got: {_args2} {_notes2}")
 
 _args3, _notes3 = _rl.llama_server_args(
-    _rl.validate({"stream_prefill": False, "low_priority": True}, _HW),
-    hw=_HW, free_vram=8.0, supported={"--no-op-offload"},
+    _rl.validate({"cpu_threads": 4, "low_priority": True}, _HW),
+    hw=_HW, free_vram=8.0, supported={"-t", "-tb"},
 )
 check("flags a llama.cpp build lacks are dropped with a note",
-      _args3 == ["--no-op-offload"]
+      _args3 == ["-t", "4", "-tb", "4"]
       and any("no --prio" in n for n in _notes3), f"got: {_args3} {_notes3}")
 
-# By default expert weights stream to the GPU while the prompt is read
-# (llama.cpp's op offload, its own default) and writing stays split, so
-# no flag is needed. Switched off, weights stay put in both phases.
-check("prompt streaming is the default and adds no flag",
+# Streaming experts to the GPU while reading the prompt, and splitting
+# compute while writing, are llama.cpp's defaults and always faster -
+# so they are not settings, and no caps means no flags at all.
+check("no caps add no flags, and weight streaming is never switched off",
       _rl.llama_server_args(dict(_rl.DEFAULTS), hw=_HW, free_vram=8.0) == ([], []))
-check("with prompt streaming off, weights never leave their processor",
-      _rl.llama_server_args(_rl.validate({"stream_prefill": False}, _HW),
-                            hw=_HW, free_vram=8.0) == (["--no-op-offload"], []))
+check("weight streaming is not a setting",
+      _rejects({"stream_prefill": False}))
 
 _real_hw, _real_file, _real_current = _rl.hardware, _rl.LIMITS_FILE, _rl._current
 _limits_dir = _tempfile.mkdtemp()

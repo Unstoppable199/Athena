@@ -546,7 +546,6 @@
   const limitsStatus = document.getElementById("limits-status");
   const limitsNotes = document.getElementById("limits-notes");
   const limitRows = Array.from(limitsPanel.querySelectorAll(".limit-row"));
-  const streamPrefillBox = document.getElementById("limit-stream-prefill");
   const lowPriorityBox = document.getElementById("limit-low-priority");
 
   /* The most each slider may reach, per limit, from the hardware. */
@@ -596,7 +595,6 @@
     }
 
     lowPriorityBox.checked = Boolean(limits.low_priority);
-    streamPrefillBox.checked = limits.stream_prefill !== false;
 
     const notes = data.notes || [];
     limitsNotes.hidden = notes.length === 0;
@@ -614,10 +612,7 @@
   }
 
   async function saveLimits() {
-    const body = {
-      low_priority: lowPriorityBox.checked,
-      stream_prefill: streamPrefillBox.checked,
-    };
+    const body = { low_priority: lowPriorityBox.checked };
 
     for (const row of limitRows) {
       const on = row.querySelector(".limit-on").checked;
@@ -658,6 +653,15 @@
   for (const row of limitRows) {
     row.querySelector(".limit-on").addEventListener("change", () => syncLimitRow(row));
     row.querySelector(".limit-range").addEventListener("input", () => syncLimitRow(row));
+  }
+
+  /* Each "i" opens the explanation it names in aria-controls. */
+  for (const btn of limitsPanel.querySelectorAll(".info-btn")) {
+    btn.addEventListener("click", () => {
+      const tip = document.getElementById(btn.getAttribute("aria-controls"));
+      tip.hidden = !tip.hidden;
+      btn.setAttribute("aria-expanded", String(!tip.hidden));
+    });
   }
 
   limitsToggle.addEventListener("click", () => showLimits(limitsPanel.hidden));

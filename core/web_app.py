@@ -111,7 +111,6 @@ class LimitsRequest(BaseModel):
     cpu_cores: int | None = None
     ram_gb: float | None = None
     low_priority: bool = False
-    stream_prefill: bool = True
 
 
 # One reply at a time. FastAPI runs a plain `def` endpoint on a

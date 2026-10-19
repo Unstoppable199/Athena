@@ -137,14 +137,13 @@ How the writer divides work between the GPU and the CPU depends on the phase:
   The experts run on the CPU from RAM, memory-mapped from the SSD. Only the
   small activations between layers cross PCIe. For a single token, the CPU
   reading its own RAM is faster than copying the same weights to the GPU.
-- **Reading the prompt and evidence**, thousands of tokens per batch: with
-  "Stream expert weights to the GPU while reading the prompt" on (the
-  default), llama.cpp streams CPU-side expert weights to the GPU and computes
-  them there. One copy then serves the whole batch. Turning it off adds
-  `--no-op-offload`, which keeps every weight on its own processor in both
-  phases.
+- **Reading the prompt and evidence**, thousands of tokens per batch:
+  llama.cpp streams CPU-side expert weights to the GPU and computes them
+  there. One copy then serves the whole batch.
 
-Ollama models always split by layer. Flags that the installed llama.cpp
+Both are llama.cpp's defaults and always the faster choice, so they are not
+settings. Each setting in the panel has an "i" button that explains it.
+Ollama models split by layer. Flags that the installed llama.cpp
 build does not support are skipped and listed in the panel.
 
 Lower caps make answers slower. In particular, a RAM cap forces more of the

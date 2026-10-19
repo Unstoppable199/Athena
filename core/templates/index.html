@@ -322,7 +322,7 @@
     font-size: 19px;      /* SIZE: text in the limits panel */
   }
 
-  .limits-hw, .limits-hint {
+  .limits-hw {
     margin: 0;
     color: var(--muted);
     font-size: 17px;      /* SIZE: explanations in the limits panel */
@@ -364,6 +364,51 @@
 
   .limit-toggle { line-height: 1.4; }
 
+  .limit-name {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .limit-name .limits-section { margin-top: 0; }
+
+  .info-btn {
+    width: 22px;
+    height: 22px;
+    flex-shrink: 0;
+    border: 1px solid var(--border);
+    border-radius: 50%;
+    background: none;
+    color: var(--muted);
+    font-family: Georgia, serif;
+    font-style: italic;
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .info-btn:hover, .info-btn[aria-expanded="true"] {
+    color: var(--text);
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .info-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .limit-tip {
+    margin: -8px 0 0 28px;
+    padding: 10px 12px;
+    border-left: 2px solid var(--accent);
+    background: var(--panel);
+    border-radius: 8px;
+    color: var(--muted);
+    font-size: 16px;
+    line-height: 1.5;
+  }
+
+  .limit-tip[hidden] { display: none; }
+
   .limit-row input[type="range"] { width: 100%; accent-color: var(--accent); }
   .limit-row input[type="range"]:disabled { opacity: 0.35; }
   .limit-row input[type="checkbox"], .limit-toggle input {
@@ -393,7 +438,7 @@
   @media (max-width: 640px) {
     #limits-panel { right: 16px; }
     .limit-row { grid-template-columns: 1fr 100px; }
-    .limit-row label { grid-column: 1 / -1; }
+    .limit-row .limit-name { grid-column: 1 / -1; }
   }
 
   /* A short drop, so the panel reads as coming from the button rather
@@ -1639,50 +1684,91 @@
     <div class="limits-body">
       <p class="limits-hw" id="limits-hw">Reading this machine...</p>
 
+      <!-- Explanations live behind the "i" buttons, one per setting, so
+           the panel itself is only the controls. -->
       <div class="limit-row" data-limit="vram_gb" data-unit="GB" data-min="1" data-step="0.5">
-        <label><input type="checkbox" class="limit-on"> GPU memory</label>
+        <div class="limit-name">
+          <label><input type="checkbox" class="limit-on"> GPU memory</label>
+          <button class="info-btn" type="button" aria-controls="tip-vram"
+                  aria-expanded="false" aria-label="About GPU memory">i</button>
+        </div>
         <input type="range" class="limit-range" aria-label="GPU memory cap">
         <span class="limit-value"></span>
       </div>
+      <p class="limit-tip" id="tip-vram" hidden>
+        The most graphics memory Athena's models may use. A lower cap moves
+        more of the model to the CPU, which is slower.
+      </p>
+
       <div class="limit-row" data-limit="cpu_threads" data-unit="threads" data-min="1" data-step="1">
-        <label><input type="checkbox" class="limit-on"> CPU threads</label>
+        <div class="limit-name">
+          <label><input type="checkbox" class="limit-on"> CPU threads</label>
+          <button class="info-btn" type="button" aria-controls="tip-threads"
+                  aria-expanded="false" aria-label="About CPU threads">i</button>
+        </div>
         <input type="range" class="limit-range" aria-label="CPU thread cap">
         <span class="limit-value"></span>
       </div>
+      <p class="limit-tip" id="tip-threads" hidden>
+        How many CPU threads the models compute with. Fewer leaves more for
+        other apps, but answers take longer.
+      </p>
+
       <div class="limit-row" data-limit="cpu_cores" data-unit="cores" data-min="1" data-step="1">
-        <label><input type="checkbox" class="limit-on"> CPU cores</label>
+        <div class="limit-name">
+          <label><input type="checkbox" class="limit-on"> CPU cores</label>
+          <button class="info-btn" type="button" aria-controls="tip-cores"
+                  aria-expanded="false" aria-label="About CPU cores">i</button>
+        </div>
         <input type="range" class="limit-range" aria-label="CPU cores to use">
         <span class="limit-value"></span>
       </div>
+      <p class="limit-tip" id="tip-cores" hidden>
+        Keeps Deep mode's writer on this many cores, leaving the rest free
+        for the rest of your PC.
+      </p>
+
       <div class="limit-row" data-limit="ram_gb" data-unit="GB" data-min="2" data-step="0.5">
-        <label><input type="checkbox" class="limit-on"> RAM (Deep writer)</label>
+        <div class="limit-name">
+          <label><input type="checkbox" class="limit-on"> RAM</label>
+          <button class="info-btn" type="button" aria-controls="tip-ram"
+                  aria-expanded="false" aria-label="About RAM">i</button>
+        </div>
         <input type="range" class="limit-range" aria-label="RAM cap">
         <span class="limit-value"></span>
       </div>
-
-      <label class="limit-toggle">
-        <input type="checkbox" id="limit-low-priority">
-        Run at low priority, so the rest of the PC stays responsive
-      </label>
-
-      <div class="limits-section">How the work is split</div>
-      <p class="limits-hint">
-        While Deep mode's writer is writing, the GPU and CPU each compute
-        with the weights in their own memory: attention on the GPU from
-        VRAM, experts on the CPU from RAM. Only the small results between
-        layers move.
+      <p class="limit-tip" id="tip-ram" hidden>
+        The most RAM Deep mode's writer may hold. With less, more of the model
+        is re-read from the SSD, which is slower. Takes effect immediately,
+        even mid-answer. Ollama models can't be capped; they always need
+        their full size.
       </p>
-      <label class="limit-toggle">
-        <input type="checkbox" id="limit-stream-prefill">
-        Stream expert weights to the GPU while reading the prompt
-        (faster for long evidence; writing stays split)
-      </label>
 
-      <p class="limits-hint">
-        Caps apply the next time a model loads. The RAM cap applies to Deep
-        mode's writer, straight away if it is running; Ollama models always
-        need their full size in RAM and VRAM. Lower caps mean slower answers.
+      <div class="limit-name">
+        <label class="limit-toggle">
+          <input type="checkbox" id="limit-low-priority"> Low priority
+        </label>
+        <button class="info-btn" type="button" aria-controls="tip-priority"
+                aria-expanded="false" aria-label="About low priority">i</button>
+      </div>
+      <p class="limit-tip" id="tip-priority" hidden>
+        Deep mode's writer lets your other apps go first, so the PC stays
+        responsive. Answers slow down while you're using other apps.
       </p>
+
+      <div class="limit-name">
+        <span class="limits-section">How the GPU and CPU share the work</span>
+        <button class="info-btn" type="button" aria-controls="tip-split"
+                aria-expanded="false" aria-label="About how the work is split">i</button>
+      </div>
+      <p class="limit-tip" id="tip-split" hidden>
+        Always on, because it's the fastest setup. While Deep mode writes,
+        the GPU computes attention from its memory and the CPU computes the
+        experts from RAM; only small results pass between them. While it
+        reads the prompt, expert weights are streamed to the GPU, which is
+        faster when there's a lot of evidence to read.
+      </p>
+
       <p class="limits-notes" id="limits-notes" hidden></p>
 
       <div class="limits-actions">

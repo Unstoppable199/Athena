@@ -25,16 +25,15 @@ How the writer's work is divided depends on the phase:
         a single token the CPU reading its own RAM beats shipping the
         same weights over PCIe to a faster GPU.
 
-    Reading the prompt (thousands of tokens per batch)   with
-        stream_prefill on, llama.cpp's op offload streams CPU-side
-        expert weights to the GPU and computes them there. One copy now
-        serves a whole batch of tokens, so the GPU's speed wins. llama.cpp
-        only does this for large batches, never while writing.
+    Reading the prompt (thousands of tokens per batch)   llama.cpp's
+        op offload streams CPU-side expert weights to the GPU and
+        computes them there. One copy serves a whole batch of tokens,
+        so the GPU's speed wins. llama.cpp only does this for large
+        batches, never while writing.
 
-stream_prefill off keeps every weight with the processor that holds it
-in both phases (--no-op-offload). Ollama always splits by layer:
-num_gpu decides which layers live on the GPU, and each layer is
-computed wherever it lives.
+Both are llama.cpp's defaults and always the faster choice, so neither
+is a setting. Ollama splits by layer: num_gpu decides which layers live
+on the GPU, and each layer is computed wherever it lives.
 
 Caps are saved to the workspace and apply the next time a model loads;
 the RAM cap is also applied straight away to a writer that is running.
@@ -59,8 +58,6 @@ DEFAULTS = {
     "cpu_cores": None,
     "ram_gb": None,
     "low_priority": False,
-    # Stream CPU-side weights to the GPU while reading the prompt.
-    "stream_prefill": True,
 }
 
 # Below this the writer's own buffers no longer fit and it thrashes.
@@ -190,7 +187,6 @@ def validate(raw: dict, hw: dict = None) -> dict:
     limits["ram_gb"] = number("ram_gb", MIN_RAM_GB, hw.get("ram_gb"))
 
     limits["low_priority"] = bool(raw.get("low_priority", limits["low_priority"]))
-    limits["stream_prefill"] = bool(raw.get("stream_prefill", limits["stream_prefill"]))
 
     # Threads pinned to fewer cores than there are threads just queue.
     if limits["cpu_cores"] and limits["cpu_threads"]:
@@ -274,10 +270,6 @@ def llama_server_args(limits: dict, base_args: str = "", hw: dict = None,
     hw = hw or hardware()
     wanted = []
     notes = []
-
-    # Op offload is llama.cpp's default; it only needs switching off.
-    if not limits.get("stream_prefill", True):
-        wanted.append(("--no-op-offload", []))
 
     if limits.get("vram_gb"):
         free = free_vram if free_vram is not None else free_vram_gb()
