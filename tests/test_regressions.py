@@ -4534,6 +4534,22 @@ _real_unload = _ultra.unload_ollama_models
 _ultra.unload_ollama_models = lambda agent: None
 
 try:
+    # Small talk never reaches the gatherer or the 235B writer: "hi"
+    # used to wait for both. The chat path answers it on the 20B model.
+    for _greeting in ("hi", "thanks a lot", "ok cool"):
+        _gh = _FakeGatherer([[{"name": "web_search", "arguments": {"query": "x"}}]])
+        _ch = _FakeComposer([])
+        _hi = _ultra_agent(_gh, _ch, _TypeExecutor({})).respond(_greeting)
+        check(f"'{_greeting}' in Ultra is answered directly, without the pipeline",
+              _hi == "chat reply" and _gh.briefs == [] and _ch.starts == 0,
+              f"got: {_hi!r}, gatherer calls={len(_gh.briefs)}, writer starts={_ch.starts}")
+
+    _gq = _FakeGatherer([[]])
+    _cq = _FakeComposer(["An answer."])
+    _ultra_agent(_gq, _cq, _TypeExecutor({})).respond("hi, what causes tides?")
+    check("a greeting with a real question still goes through Ultra's pipeline",
+          len(_gq.briefs) == 1 and _cq.starts == 1)
+
     # The gatherer searches, repeats itself (deduplicated), and stops.
     _search = {"name": "web_search",
                "arguments": {"query": "London weather", "category": "weather"}}
@@ -4571,7 +4587,7 @@ try:
 
     # Nothing to look up: the writer answers on its own, without a schema.
     _c2 = _FakeComposer(["Hello! How can I help?"])
-    _direct = _ultra_agent(_FakeGatherer([[]]), _c2, _TypeExecutor({})).respond("hi there")
+    _direct = _ultra_agent(_FakeGatherer([[]]), _c2, _TypeExecutor({})).respond("explain why the sea has tides")
     check("ultra mode with no tools lets the writer answer directly",
           _direct == "Hello! How can I help?" and _c2.schemas == [None],
           f"got: {_direct!r}, {_c2.schemas}")
@@ -4584,7 +4600,7 @@ try:
     _c3 = _FakeComposer(["unused"], on_complete=_press_stop)
     _stopped = False
     try:
-        _ultra_agent(_FakeGatherer([[]]), _c3, _TypeExecutor({})).respond("hi")
+        _ultra_agent(_FakeGatherer([[]]), _c3, _TypeExecutor({})).respond("what causes tides?")
     except _Stopped:
         _stopped = True
     finally:

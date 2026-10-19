@@ -45,6 +45,7 @@ from core.router import (
     names_a_new_subject,
     resolve_pending_file_selection,
     selection_is_pending,
+    is_small_talk,
 )
 from core.grounded_prompt import (
     GROUNDED_SCHEMA,
@@ -3926,7 +3927,12 @@ ANSWER
             # Ultra mode has no router: its gatherer decides for itself
             # whether anything needs looking up, and the writer answers
             # directly when it does not.
-            route = "capability"
+            #
+            # Except small talk. "hi" went through the gatherer and then
+            # to the 235B writer - a long wait on a laptop for a greeting.
+            # It is answered by the chat path instead, which in Ultra runs
+            # on the 20B gatherer model and takes seconds.
+            route = "chat" if is_small_talk(message) else "capability"
 
         else:
             PROGRESS.set("Working out what you need", "route")

@@ -705,6 +705,12 @@ _SMALL_TALK = re.compile(
 )
 
 
+
+def is_small_talk(message: str) -> bool:
+    """Whether a message is only greetings or acknowledgements."""
+
+    return bool(_SMALL_TALK.match(message or ""))
+
 def is_active_file_request(state, message: str) -> bool:
     """Return True when the request refers to the selected file."""
 
