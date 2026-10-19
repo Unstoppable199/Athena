@@ -461,6 +461,13 @@ class BenchmarkRequest(BaseModel):
 
 class ApplyRequest(BaseModel):
     apply: bool = True
+    # What the Limits panel shows, saved or not; the starting point for
+    # Apply and Undo so neither throws away a change on screen.
+    limits: LimitsRequest | None = None
+
+
+# The sliders Apply may move. Low priority is the user's alone.
+_APPLIED_SLIDERS = ("vram_gb", "cpu_threads", "cpu_cores", "ram_gb")
 
 
 def _benchmark_models() -> list:
@@ -630,6 +637,17 @@ def apply_benchmark(request: ApplyRequest):
 
     floors = _mode_floors()
 
+    current = resource_limits.load()
+    if request.limits is not None:
+        try:
+            current = resource_limits.validate(request.limits.model_dump(), floors=floors)
+        except ValueError as error:
+            print(f"[BENCHMARK] ignoring the panel's limits: {error}")
+
+    # Only the sliders Apply moved, as they were before the first Apply.
+    previous = tuning.previous_limits() if tuning.load() else None
+    previous = {k: v for k, v in (previous or {}).items() if k in _APPLIED_SLIDERS}
+
     if request.apply:
         results = benchmark.load_results().get("models") or {}
         recommended = {
@@ -637,23 +655,19 @@ def apply_benchmark(request: ApplyRequest):
             for name, data in results.items()
             if isinstance(data, dict) and data.get("recommended")
         }
-        before = tuning.previous_limits() if tuning.load() else None
-        before = before or resource_limits.load()
-        tuning.save(recommended, previous_limits=before)
-
-        try:
-            resource_limits.save({**before, **_applied_limits(recommended, floors)},
-                                 floors=floors)
-        except ValueError as error:
-            print(f"[BENCHMARK] could not set the sliders: {error}")
+        caps = _applied_limits(recommended, floors)
+        # Applying again keeps the values from before the first Apply.
+        previous = {**{k: current[k] for k in caps}, **previous}
+        tuning.save(recommended, previous_limits=previous)
+        target = {**current, **caps}
     else:
-        before = tuning.previous_limits()
         tuning.clear()
-        if before is not None:
-            try:
-                resource_limits.save(before, floors=floors)
-            except ValueError as error:
-                print(f"[BENCHMARK] could not restore the limits: {error}")
+        target = {**current, **previous}
+
+    try:
+        resource_limits.save(target, floors=floors)
+    except ValueError as error:
+        print(f"[BENCHMARK] could not set the sliders: {error}")
 
     return {**_benchmark_report(), "limits_report": _limits_report()}
 

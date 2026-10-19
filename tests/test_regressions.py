@@ -5778,6 +5778,29 @@ try:
             _bc.post("/benchmark/apply", json={"apply": False})
         check("the GPU slider is left alone when a model places its own layers",
               _set["vram_gb"] is None and _set["cpu_threads"] == 8, f"got: {_set}")
+
+        # The panel shows unsaved changes: 10 threads, RAM 9 GB, low priority on.
+        _rl.save({**_rl.DEFAULTS, "cpu_threads": 12})
+        _panel = {**_rl.DEFAULTS, "cpu_threads": 10, "ram_gb": 9, "low_priority": True}
+        _webapp._model_layout = lambda name: (24, 12.0) if name == "qwen3:8b" else None
+        try:
+            _bc.post("/benchmark/apply", json={"apply": True, "limits": _panel})
+            _set = _rl.load()
+            # Low priority switched off and saved while applied.
+            _rl.save({**_set, "low_priority": False})
+            _bc.post("/benchmark/apply", json={"apply": False,
+                                               "limits": {**_set, "low_priority": False}})
+            _back = _rl.load()
+        finally:
+            _webapp._model_layout = _real_layout
+        check("Apply starts from what the panel shows and leaves low priority alone",
+              _set["cpu_threads"] == 8 and _set["ram_gb"] == 9 and _set["low_priority"] is True,
+              f"got: {_set}")
+        check("Undo restores the panel's values from before Apply, not the last saved ones",
+              _back["cpu_threads"] == 10 and _back["ram_gb"] == 9, f"got: {_back}")
+        check("Undo never changes low priority",
+              _back["low_priority"] is False, f"got: {_back}")
+        _rl.save({**_rl.DEFAULTS, "cpu_threads": 12})
         _bench.RESULTS_FILE.write_text(_bjson.dumps({"run_at": "2026-10-19T15:00", "models": {
             "qwen3:8b": {"kind": "ollama", "configs": [], "recommended": {"threads": 8}},
             "W": {"kind": "llama.cpp", "configs": [], "recommended": {"threads": 16, "ubatch": 2048}},

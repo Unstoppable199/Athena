@@ -990,12 +990,16 @@
   });
 
   benchApply.addEventListener("click", async () => {
-    await postBenchmark("/benchmark/apply", { apply: benchApply.textContent === "Apply" });
-    // Apply sets the threads slider to the tuned value; Undo restores it.
+    /* Sent as shown, saved or not, so Apply and Undo start from what is
+       on screen; they move only the sliders the benchmark sets. */
+    await postBenchmark("/benchmark/apply", {
+      apply: benchApply.textContent === "Apply",
+      limits: limitsBody(),
+    });
     loadLimits();
   });
 
-  async function saveLimits() {
+  function limitsBody() {
     const body = { low_priority: lowPriorityBox.checked };
 
     for (const row of limitRows) {
@@ -1003,6 +1007,11 @@
       const value = Number(row.querySelector(".limit-range").value);
       body[row.dataset.limit] = on ? value : null;
     }
+    return body;
+  }
+
+  async function saveLimits() {
+    const body = limitsBody();
 
     limitsStatus.textContent = "Saving...";
 
