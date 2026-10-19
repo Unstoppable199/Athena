@@ -422,6 +422,10 @@
 
   .limit-reco[hidden] { display: none; }
 
+  /* A benchmark finding inside a setting's tip. */
+  .tip-reco { display: block; margin-top: 6px; color: var(--accent); }
+  .tip-reco:empty { display: none; }
+
   .bench-results {
     display: grid;
     grid-template-columns: 1fr auto auto;
@@ -1868,11 +1872,8 @@
         <span class="limit-value"></span>
       </div>
       <p class="limit-tip" id="tip-vram" hidden>
-        The most graphics memory Athena's models may use. A lower cap moves
-        more of the model to the CPU, which is slower. On a Mac this is the
-        share of unified memory the GPU may take. The lowest setting is
-        what the current mode needs for its models to fit in memory, so it
-        changes with the mode.
+        Most GPU memory the models may use. The lowest step is what the mode needs.
+        <span class="tip-reco" id="reco-gpu"></span>
       </p>
 
       <div class="limit-row" data-limit="cpu_threads" data-unit="threads" data-min="1" data-step="1">
@@ -1885,12 +1886,9 @@
         <span class="limit-value"></span>
       </div>
       <p class="limit-tip" id="tip-threads" hidden>
-        How many CPU threads the models compute with. Fewer leaves more for
-        other apps, but answers take longer.
+        CPU threads the models use.
+        <span class="tip-reco" id="reco-threads"></span>
       </p>
-      <!-- What the last benchmark found, kept in view whenever there is a
-           result: the cap above still decides the most any model uses. -->
-      <p class="limit-reco" id="reco-threads" hidden></p>
 
       <div class="limit-row" data-limit="cpu_cores" data-unit="cores" data-min="1" data-step="1">
         <div class="limit-name">
@@ -1902,8 +1900,7 @@
         <span class="limit-value"></span>
       </div>
       <p class="limit-tip" id="tip-cores" hidden>
-        Keeps Ultra mode's writer on this many cores, leaving the rest free
-        for the rest of your PC.
+        Cores Ultra's writer may run on.
       </p>
 
       <div class="limit-row" data-limit="ram_gb" data-unit="GB" data-min="2" data-step="0.5">
@@ -1916,10 +1913,7 @@
         <span class="limit-value"></span>
       </div>
       <p class="limit-tip" id="tip-ram" hidden>
-        The most RAM Ultra mode's writer may hold. With less, more of the model
-        is re-read from the SSD, which is slower. Takes effect immediately,
-        even mid-answer. Ollama models can't be capped; they always need
-        their full size.
+        Most RAM Ultra's writer may hold; less means more SSD reads.
       </p>
 
       <div class="limit-name">
@@ -1930,21 +1924,7 @@
                 aria-expanded="false" aria-label="About low priority">i</button>
       </div>
       <p class="limit-tip" id="tip-priority" hidden>
-        Ultra mode's writer lets your other apps go first, so the PC stays
-        responsive. Answers slow down while you're using other apps.
-      </p>
-
-      <div class="limit-name">
-        <span class="limits-section">How the GPU and CPU share the work</span>
-        <button class="info-btn" type="button" aria-controls="tip-split"
-                aria-expanded="false" aria-label="About how the work is split">i</button>
-      </div>
-      <p class="limit-tip" id="tip-split" hidden>
-        Always on, because it's the fastest setup. While Ultra mode writes,
-        the GPU computes attention from its memory and the CPU computes the
-        experts from RAM; only small results pass between them. While it
-        reads the prompt, expert weights are streamed to the GPU, which is
-        faster when there's a lot of evidence to read.
+        Lets your other apps go first.
       </p>
 
       <div class="limit-name">
@@ -1953,15 +1933,11 @@
                 aria-expanded="false" aria-label="About the benchmark">i</button>
       </div>
       <p class="limit-tip" id="tip-bench" hidden>
-        Measures how fast each model writes and reads on this PC at different
-        thread counts - and, for Ultra's writer, batch sizes - and recommends
-        the fastest. Nothing changes until you press Apply, and applied
-        settings never go past your caps above. Athena can't answer while it
-        runs; the models take a few minutes, Ultra's writer 20-40 more.
+        Finds each model's fastest settings on this PC. Nothing changes until you press Apply.
       </p>
       <div class="bench-results" id="bench-results"></div>
       <label class="limit-toggle" id="bench-writer-row" hidden>
-        <input type="checkbox" id="bench-writer"> Include Ultra's writer (20-40 minutes)
+        <input type="checkbox" id="bench-writer"> Include Ultra's writer (~30 min)
       </label>
       <div class="bench-actions">
         <span id="bench-status" role="status"></span>

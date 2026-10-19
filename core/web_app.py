@@ -498,6 +498,13 @@ def _benchmark_report() -> dict:
         "applied": tuning.load(),
         "writer": (_ultra_writer() or {}).get("label"),
         "models": _benchmark_models(),
+        # Results are shown per mode: the model that writes its answers,
+        # and for Ultra the 235B writer beside its gatherer.
+        "modes": [
+            {"name": name, "label": config["label"], "model": config["response"],
+             "writer": config.get("composer")}
+            for name, config in MODES.items()
+        ],
     }
 
 
@@ -523,13 +530,14 @@ def start_benchmark(request: BenchmarkRequest):
         _TURN.release()
         return {"ok": False, "error": "Wait for the current reply to finish."}
 
-    from models.ollama_model import NUM_CTX, _limit_options
+    from models.ollama_model import NUM_CTX, _limit_options, _model_layout
     from ollama import Client
 
     def base_options(model):
-        # The user's GPU cap applies, so the numbers match real use; the
-        # thread count is what is being measured.
-        options = {"num_ctx": NUM_CTX, **_limit_options(model)}
+        # The user's caps apply, so the numbers match real use; whatever
+        # is being measured is set per run, and a previously applied
+        # result is left out so it can't bias the new one.
+        options = {"num_ctx": NUM_CTX, **_limit_options(model, use_tuning=False)}
         options.pop("num_thread", None)
         return options
 
@@ -553,6 +561,7 @@ def start_benchmark(request: BenchmarkRequest):
         base_options=base_options,
         before_writer=before_writer,
         release=_TURN.release,
+        layout=_model_layout,
     )
 
     if not started:

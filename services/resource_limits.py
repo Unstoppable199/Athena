@@ -300,6 +300,9 @@ def llama_server_args(limits: dict, base_args: str = "", hw: dict = None,
         batch = str(int(tuned["ubatch"]))
         wanted += [("-ub", [batch]), ("-b", [batch])]
 
+    if "flash_attn" in tuned:
+        wanted.append(("-fa", ["on" if tuned["flash_attn"] else "off"]))
+
     if limits.get("cpu_cores"):
         span = f"0-{int(limits['cpu_cores']) - 1}"
         wanted += [("-Cr", [span]), ("-Crb", [span])]

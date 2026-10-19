@@ -753,13 +753,9 @@
     /* Every GPU found, with how much memory a model could use on it.
        "shared" marks graphics that borrow system RAM - Apple Silicon
        and most integrated chips - rather than having their own. */
-    const gpus = (hw.gpus || []).map((g) =>
-      g.vram_gb ? g.name + " (" + g.vram_gb + " GB" + (g.shared ? " shared" : "") + ")"
-                : g.name);
-
     document.getElementById("limits-hw").textContent = [
-      gpus.length ? gpus.join(", ") : "No GPU detected",
-      (hw.cpu ? hw.cpu + ", " : "") + hw.cpu_threads + " threads",
+      hw.gpu ? hw.gpu.replace(/^NVIDIA GeForce /, "") + (hw.vram_gb ? " " + hw.vram_gb + " GB" : "") : "No GPU",
+      hw.cpu_threads + " threads",
       hw.ram_gb ? hw.ram_gb + " GB RAM" : null,
     ].filter(Boolean).join(" · ");
 
@@ -833,6 +829,7 @@
   const benchWriter = document.getElementById("bench-writer");
   const benchWriterRow = document.getElementById("bench-writer-row");
   const recoThreads = document.getElementById("reco-threads");
+  const recoGpu = document.getElementById("reco-gpu");
   let benchPoll = null;
   let benchRunning = false;
 
@@ -848,70 +845,108 @@
     return value >= 10 ? value.toFixed(0) + " tok/s" : value.toFixed(2) + " tok/s";
   }
 
+  /* Every measured setting of one recommendation, in words. */
+  function describeSettings(rec) {
+    return [
+      rec.threads ? rec.threads + " threads" : null,
+      rec.num_gpu !== undefined && rec.num_gpu !== null ? rec.num_gpu + " GPU layers" : null,
+      rec.num_batch ? "batch " + rec.num_batch : null,
+      rec.ubatch ? "batch " + rec.ubatch : null,
+      rec.flash_attn !== undefined ? "flash attention " + (rec.flash_attn ? "on" : "off") : null,
+    ].filter(Boolean).join(", ") || "defaults";
+  }
+
+  /* Writing speed at the recommended settings. */
+  function recommendedSpeed(entry) {
+    const rec = entry.recommended || {};
+    const configs = entry.configs || [];
+
+    if (entry.kind === "llama.cpp") {
+      const row = configs.find((c) => c.n_gen && !c.n_prompt && c.threads === rec.threads
+                                      && c.flash_attn === rec.flash_attn);
+      return row ? row.tps : null;
+    }
+
+    const same = (a, b) => (a === undefined || a === null ? null : a) === (b === undefined ? null : b);
+    const row = configs.find((c) => c.threads === rec.threads && same(c.num_gpu, rec.num_gpu)
+                                    && (same(c.num_batch, rec.num_batch) || (!rec.num_batch && c.num_batch === null)));
+    return row ? row.gen_tps : null;
+  }
+
   function renderBenchmark(data) {
     benchRunning = Boolean(data.running);
     const models = (data.results && data.results.models) || {};
     const applied = data.applied || {};
     const names = Object.keys(models);
+    const anyApplied = Object.keys(applied).length > 0;
 
     benchResults.innerHTML = "";
 
-    if (names.length) {
-      ["Model", "Best setting", "Writing"].forEach((h) =>
-        benchResults.appendChild(benchCell(h, "bench-head" + (h === "Model" ? "" : " bench-num"))));
+    /* One row per mode, for the model that writes its answers. Ultra
+       shows its gatherer and, once measured, its 235B writer. */
+    const modes = (data.modes || []).filter((m) => models[m.model] || models[m.writer]);
+    const settingsOf = (name) => (anyApplied ? applied[name] : (models[name] || {}).recommended) || null;
+    const short = (rec) => rec ? describeSettings(rec) : "-";
 
-      for (const name of names) {
-        const entry = models[name];
-        const rec = entry.recommended || {};
-        const configs = entry.configs || [];
-        const best = configs.find((c) => c.threads === rec.threads && (c.gen_tps || (c.n_gen && !c.n_prompt)));
-        const speed = best ? (best.gen_tps || best.tps) : null;
-        const setting = [
-          rec.threads ? rec.threads + " threads" : null,
-          rec.ubatch ? "batch " + rec.ubatch : null,
-        ].filter(Boolean).join(", ") || "-";
-        const isApplied = applied[name] && JSON.stringify(applied[name]) === JSON.stringify(rec);
+    if (modes.length) {
+      ["Mode", "Best settings", "Writing"].forEach((h) =>
+        benchResults.appendChild(benchCell(h, "bench-head" + (h === "Mode" ? "" : " bench-num"))));
 
-        benchResults.appendChild(benchCell(name + (isApplied ? "  (applied)" : ""), "bench-model"));
-        benchResults.appendChild(benchCell(setting, "bench-num"));
-        benchResults.appendChild(benchCell(fmtRate(speed), "bench-num"));
+      for (const mode of modes) {
+        const parts = [];
+        if (models[mode.model]) parts.push(short(settingsOf(mode.model)));
+        if (mode.writer && models[mode.writer]) parts.push("writer: " + short(settingsOf(mode.writer)));
+
+        const speedSource = mode.writer && models[mode.writer] ? models[mode.writer] : models[mode.model];
+        const inUse = anyApplied && [mode.model, mode.writer].some((n) => n && applied[n]);
+
+        benchResults.appendChild(benchCell(mode.label + (inUse ? " ✓" : ""), "bench-model"));
+        benchResults.appendChild(benchCell(parts.join(" · ") || "-", "bench-num"));
+        benchResults.appendChild(benchCell(fmtRate(speedSource ? recommendedSpeed(speedSource) : null), "bench-num"));
       }
 
       if (data.results.run_at) {
+        const when = new Date(data.results.run_at);
         benchResults.appendChild(benchCell(
-          "Measured " + data.results.run_at.replace("T", " at "), "bench-when"));
+          isNaN(when) ? data.results.run_at : when.toLocaleString([], {
+            day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }),
+          "bench-when"));
       }
     }
 
-    /* Under CPU threads: models grouped by their fastest count. */
+    /* Inside the tips: the same findings, by mode. */
+    const prefix = anyApplied ? "In use: " : "Best: ";
     const byThreads = {};
-    for (const name of names) {
-      const t = (models[name].recommended || {}).threads;
-      if (t) (byThreads[t] = byThreads[t] || []).push(name);
+    const gpuLayers = [];
+    for (const mode of modes) {
+      const rec = settingsOf(mode.model);
+      if (!rec) continue;
+      if (rec.threads) (byThreads[rec.threads] = byThreads[rec.threads] || []).push(mode.label);
+      if (rec.num_gpu !== undefined && rec.num_gpu !== null) {
+        gpuLayers.push(mode.label + " " + rec.num_gpu + " layers");
+      }
     }
-    const groups = Object.keys(byThreads).sort((a, b) => a - b)
-      .map((t) => t + " for " + byThreads[t].join(", "));
-    recoThreads.hidden = groups.length === 0;
-    recoThreads.textContent = groups.length ? "Fastest on this PC: " + groups.join("; ") + "." : "";
+    const threadGroups = Object.keys(byThreads).sort((a, b) => a - b)
+      .map((n) => n + " (" + byThreads[n].join(", ") + ")");
 
-    const anyApplied = Object.keys(applied).length > 0;
+    recoThreads.textContent = threadGroups.length ? prefix + threadGroups.join("; ") : "";
+    recoGpu.textContent = gpuLayers.length ? prefix + gpuLayers.join("; ") : "";
+
     benchApply.hidden = names.length === 0 || benchRunning;
     benchApply.textContent = anyApplied ? "Undo" : "Apply";
-    benchApply.title = anyApplied
-      ? "Go back to the default settings"
-      : "Use each model's recommended settings (always within your caps)";
+    benchApply.title = anyApplied ? "Back to defaults" : "Use these settings (within your caps)";
 
     benchWriterRow.hidden = !data.writer || benchRunning;
     benchRun.textContent = benchRunning ? "Stop" : "Run benchmark";
 
     if (benchRunning) {
-      benchStatus.textContent = data.step + " (" + data.done + " of " + data.total + ")";
+      benchStatus.textContent = data.step + " · " + data.done + "/" + data.total;
     } else if (data.error) {
-      benchStatus.textContent = "Benchmark failed: " + data.error;
+      benchStatus.textContent = "Failed: " + data.error;
     } else if (data.step === "Stopped") {
-      benchStatus.textContent = "Benchmark stopped.";
+      benchStatus.textContent = "Stopped";
     } else {
-      benchStatus.textContent = anyApplied ? "Recommended settings are in use." : "";
+      benchStatus.textContent = anyApplied ? "Applied" : "";
     }
 
     clearInterval(benchPoll);

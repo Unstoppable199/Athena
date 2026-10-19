@@ -280,7 +280,7 @@ def model_size_gb(model_name):
     return layout[1] if layout else None
 
 
-def _limit_options(model_name) -> dict:
+def _limit_options(model_name, use_tuning: bool = True) -> dict:
     """Ollama options that honour the user's resource caps.
 
     Empty when nothing is capped, so an uncapped Athena sends exactly
@@ -295,23 +295,38 @@ def _limit_options(model_name) -> dict:
 
     options = {}
 
-    # The benchmark's fastest thread count for this model, if the user
-    # applied it - never beyond their CPU thread cap.
-    tuned = tuning.for_model(model_name).get("threads")
-    cap = limits.get("cpu_threads")
+    # Benchmark settings for this model, if the user applied them. Each
+    # stays inside the matching cap.
+    # (Left out while benchmarking, so an earlier result can't bias the
+    # next one.)
+    tuned = tuning.for_model(model_name) if use_tuning else {}
 
-    if tuned or cap:
-        options["num_thread"] = int(min(t for t in (tuned, cap) if t))
+    threads = [t for t in (tuned.get("threads"), limits.get("cpu_threads")) if t]
+    if threads:
+        options["num_thread"] = int(min(threads))
 
-    if limits.get("vram_gb"):
+    if tuned.get("num_batch"):
+        options["num_batch"] = int(tuned["num_batch"])
+
+    tuned_layers = tuned.get("num_gpu")
+
+    if limits.get("vram_gb") or tuned_layers is not None:
         layout = _model_layout(model_name)
 
         if layout:
             layers, size_gb = layout
             # The output layer counts as one more on top of the blocks.
             per_layer = size_gb / (layers + 1)
-            room = max(limits["vram_gb"] - _GPU_OVERHEAD_GB, 0)
-            on_gpu = int(room / per_layer)
+            choices = []
+
+            if tuned_layers is not None:
+                choices.append(int(tuned_layers))
+
+            if limits.get("vram_gb"):
+                room = max(limits["vram_gb"] - _GPU_OVERHEAD_GB, 0)
+                choices.append(int(room / per_layer))
+
+            on_gpu = min(choices)
 
             # Whatever the cap says, keep enough layers on the GPU that
             # the rest fits in RAM. A cap saved in a light mode can be

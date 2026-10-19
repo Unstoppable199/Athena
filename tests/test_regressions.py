@@ -5525,25 +5525,55 @@ check("near-ties go to fewer threads, leaving the CPU to the user",
       and _bench.pick_best([{"threads": 8, "gen_tps": None}], "gen_tps") is None)
 
 _bench_json = _bjson.dumps([
-    {"n_threads": 8, "n_ubatch": 512, "n_prompt": 2048, "n_gen": 0, "avg_ts": 9.0},
-    {"n_threads": 8, "n_ubatch": 2048, "n_prompt": 2048, "n_gen": 0, "avg_ts": 21.0},
-    {"n_threads": 16, "n_ubatch": 2048, "n_prompt": 2048, "n_gen": 0, "avg_ts": 20.5},
-    {"n_threads": 8, "n_ubatch": 512, "n_prompt": 0, "n_gen": 16, "avg_ts": 0.12},
-    {"n_threads": 16, "n_ubatch": 512, "n_prompt": 0, "n_gen": 16, "avg_ts": 0.18},
+    {"n_threads": 16, "n_ubatch": 512, "flash_attn": True, "n_prompt": 2048, "n_gen": 0, "avg_ts": 9.0},
+    {"n_threads": 16, "n_ubatch": 2048, "flash_attn": True, "n_prompt": 2048, "n_gen": 0, "avg_ts": 21.0},
+    {"n_threads": 16, "n_ubatch": 2048, "flash_attn": False, "n_prompt": 2048, "n_gen": 0, "avg_ts": 25.0},
+    {"n_threads": 8, "n_ubatch": 512, "flash_attn": True, "n_prompt": 0, "n_gen": 16, "avg_ts": 0.12},
+    {"n_threads": 16, "n_ubatch": 512, "flash_attn": True, "n_prompt": 0, "n_gen": 16, "avg_ts": 0.18},
+    {"n_threads": 16, "n_ubatch": 512, "flash_attn": False, "n_prompt": 0, "n_gen": 16, "avg_ts": 0.15},
 ])
 _rows = _bench.parse_llama_bench("build info...\n" + _bench_json)
 check("llama-bench JSON is read even after other output",
-      len(_rows) == 5 and _rows[4] == {"threads": 16, "ubatch": 512, "n_prompt": 0,
-                                       "n_gen": 16, "tps": 0.18})
-check("the writer's threads come from writing speed, its batch from reading speed",
-      _bench.recommend_writer(_rows) == {"threads": 16, "ubatch": 2048})
+      len(_rows) == 6 and _rows[4] == {"threads": 16, "ubatch": 512, "flash_attn": True,
+                                       "n_prompt": 0, "n_gen": 16, "tps": 0.18})
+# Writing chose flash attention on, so the batch comes from reading runs
+# with it on (2048 at 21 tok/s), not from the faster run with it off.
+check("the writer's threads and flash attention come from writing, its batch from reading",
+      _bench.recommend_writer(_rows) == {"threads": 16, "flash_attn": True, "ubatch": 2048},
+      f"got: {_bench.recommend_writer(_rows)}")
+
+check("GPU layers are only tuned for models that don't fit on the GPU",
+      _bench.gpu_layer_candidates(36, 6_000, 6_000) == []
+      and _bench.gpu_layer_candidates(48, 10_000, 8_000) == [35, 41, 43]
+      and _bench.gpu_layer_candidates(0, 10, 5) == [])
+
+_staged = [
+    {"stage": "threads", "threads": 4, "num_gpu": None, "num_batch": None, "gen_tps": 15.0, "prompt_tps": 160.0},
+    {"stage": "threads", "threads": 16, "num_gpu": None, "num_batch": None, "gen_tps": 12.9, "prompt_tps": 165.0},
+    {"stage": "gpu", "threads": 4, "num_gpu": 22, "num_batch": None, "gen_tps": 16.4, "prompt_tps": 170.0},
+    {"stage": "gpu", "threads": 4, "num_gpu": 14, "num_batch": None, "gen_tps": 13.1, "prompt_tps": 150.0},
+    {"stage": "batch", "threads": 4, "num_gpu": 22, "num_batch": 256, "gen_tps": 16.3, "prompt_tps": 140.0},
+    {"stage": "batch", "threads": 4, "num_gpu": 22, "num_batch": 1024, "gen_tps": 16.2, "prompt_tps": 210.0},
+]
+check("Ollama settings are chosen stage by stage: threads, GPU layers, then batch",
+      _bench.recommend_ollama(_staged) == {"threads": 4, "num_gpu": 22, "num_batch": 1024},
+      f"got: {_bench.recommend_ollama(_staged)}")
+_staged[5]["prompt_tps"] = 172.0
+check("the default batch wins a near-tie, so nothing changes for no real gain",
+      _bench.recommend_ollama(_staged) == {"threads": 4, "num_gpu": 22})
+check("settings are described in words for the panel",
+      _bench.describe({"threads": 4, "num_gpu": 22, "num_batch": 1024})
+      == "4 threads, 22 GPU layers, batch 1024"
+      and _bench.describe({"threads": 16, "flash_attn": True, "ubatch": 2048})
+      == "16 threads, batch 2048, flash attention on")
 check("garbage from llama-bench gives no rows, not a crash",
       _bench.parse_llama_bench("error: model not found") == [])
 
 _cmd = _bench.writer_command(r"C:\llama.cpp\llama-server.exe", r"C:\m\x.gguf", [8, 16], [512, 2048])
-check("the writer is benchmarked the way it is served",
+check("the writer is benchmarked the way it is served, flash attention both ways",
       _cmd[0].endswith("llama-bench.exe") and "exps=CPU" in _cmd and "8,16" in _cmd
-      and "512,2048" in _cmd and _cmd[_cmd.index("-b") + 1] == "2048")
+      and "512,2048" in _cmd and _cmd[_cmd.index("-b") + 1] == "2048"
+      and _cmd[_cmd.index("-fa") + 1] == "on,off")
 
 # Applied tuning, always inside the caps.
 _tune_dir = Path(_btf.mkdtemp())
@@ -5569,6 +5599,28 @@ try:
                                       tuned=_tuning.for_model("Writer-X"))
     check("the writer gets its applied batch size, and threads within the cap",
           " ".join(_wargs) == "-t 12 -tb 12 -ub 2048 -b 2048", f"got: {_wargs}")
+
+    _fa_args, _ = _rl.llama_server_args(dict(_rl.DEFAULTS), hw={"cpu_threads": 16},
+                                        free_vram=8.0, tuned={"flash_attn": False})
+    check("the writer gets its applied flash attention setting",
+          _fa_args == ["-fa", "off"], f"got: {_fa_args}")
+
+    # GPU layers and batch size for an Ollama model: 48 layers over 7.6 GB.
+    _om._LAYOUT["probe-tuned"] = (48, 7.6)
+    _rl._current = dict(_rl.DEFAULTS)
+    _tuning.save({"probe-tuned": {"threads": 4, "num_gpu": 30, "num_batch": 1024}})
+    check("applied GPU layers and batch size reach Ollama",
+          _om._limit_options("probe-tuned") == {"num_thread": 4, "num_batch": 1024, "num_gpu": 30},
+          f"got: {_om._limit_options('probe-tuned')}")
+    _rl._current = {**_rl.DEFAULTS, "vram_gb": 4.0}
+    check("applied GPU layers stay under the GPU cap, above the fits-in-RAM floor",
+          _om._limit_options("probe-tuned")["num_gpu"] == 20,
+          f"got: {_om._limit_options('probe-tuned')}")
+    check("benchmarking ignores what was applied earlier",
+          _om._limit_options("probe-tuned", use_tuning=False).get("num_batch") is None)
+    _om._LAYOUT.pop("probe-tuned", None)
+    _rl._current = dict(_rl.DEFAULTS)
+    _tuning.save({"probe-tuned": {"threads": 8}, "Writer-X": {"threads": 16, "ubatch": 2048}})
 
     # Endpoints, with a runner that records instead of measuring.
     class _FakeRunner:
