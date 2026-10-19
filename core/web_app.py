@@ -498,12 +498,34 @@ def _ultra_writer():
     return {"exe": ULTRA_SERVER_EXE, "model_path": ULTRA_MODEL_PATH, "label": ULTRA_MODEL_LABEL}
 
 
+def _recommended() -> dict:
+    """{model: recommended settings} from the last benchmark."""
+
+    results = benchmark.load_results().get("models") or {}
+    return {
+        name: data["recommended"]
+        for name, data in results.items()
+        if isinstance(data, dict) and data.get("recommended")
+    }
+
+
 def _benchmark_report() -> dict:
+    recommended = _recommended()
+    try:
+        slider_values = _applied_limits(recommended, _mode_floors()) if recommended else {}
+    except Exception as error:
+        print(f"[BENCHMARK] could not work out the slider values: {error}")
+        slider_values = {}
+
     return {
         "ok": True,
         **benchmark.RUNNER.state,
         "results": benchmark.load_results(),
         "applied": tuning.load(),
+        # The panel shows Undo only while both of these are in use:
+        # every model's settings, and these slider values.
+        "tuning_matches": bool(recommended) and tuning.load() == recommended,
+        "recommended_limits": slider_values,
         "writer": (_ultra_writer() or {}).get("label"),
         "models": _benchmark_models(),
         # Results are shown per mode: the model that writes its answers,
@@ -648,13 +670,10 @@ def apply_benchmark(request: ApplyRequest):
     previous = tuning.previous_limits() if tuning.load() else None
     previous = {k: v for k, v in (previous or {}).items() if k in _APPLIED_SLIDERS}
 
+    before = _effective_options()
+
     if request.apply:
-        results = benchmark.load_results().get("models") or {}
-        recommended = {
-            name: data["recommended"]
-            for name, data in results.items()
-            if isinstance(data, dict) and data.get("recommended")
-        }
+        recommended = _recommended()
         caps = _applied_limits(recommended, floors)
         # Applying again keeps the values from before the first Apply.
         previous = {**{k: current[k] for k in caps}, **previous}
@@ -669,7 +688,8 @@ def apply_benchmark(request: ApplyRequest):
     except ValueError as error:
         print(f"[BENCHMARK] could not set the sliders: {error}")
 
-    return {**_benchmark_report(), "limits_report": _limits_report()}
+    return {**_benchmark_report(), "limits_report": _limits_report(),
+            "reloading": _reload_changed(before)}
 
 
 @app.get("/limits")
@@ -689,6 +709,8 @@ def set_limits(request: LimitsRequest):
     the case where the user most wants their memory back.
     """
 
+    before = _effective_options()
+
     try:
         limits = resource_limits.save(request.model_dump(), floors=_mode_floors())
     except ValueError as error:
@@ -699,7 +721,72 @@ def set_limits(request: LimitsRequest):
     if composer is not None and composer.running:
         composer.apply_ram_cap(limits["ram_gb"])
 
-    return _limits_report()
+    return {**_limits_report(), "reloading": _reload_changed(before)}
+
+
+def _effective_options() -> dict:
+    """{model: the Ollama options its caps and tuning give} for the
+    models the current mode uses."""
+
+    from models.ollama_model import _limit_options
+
+    try:
+        names = agent.models_in_use() if hasattr(agent, "models_in_use") else set()
+        return {name: _limit_options(name) for name in names}
+    except Exception as error:
+        print(f"[LIMITS] could not read model options: {error}")
+        return {}
+
+
+def _reload_changed(before: dict) -> list:
+    """Reload, in the background, each loaded model whose options changed.
+
+    Without this a loaded model keeps its old settings until Ollama next
+    loads it, which with keep_alive -1 can be never. Skipped while a
+    reply is running; that reply's next call reloads it anyway, since
+    Ollama restarts a model whose options differ. Returns the names.
+    """
+
+    from models.ollama_model import _CLIENT, OllamaModel
+
+    after = _effective_options()
+    changed = [name for name in after if after[name] != before.get(name)]
+    if not changed:
+        return []
+
+    try:
+        loaded = {m.get("model") or m.get("name") for m in _CLIENT.ps().get("models") or []}
+    except Exception:
+        return []
+
+    names = [n for n in changed if n in loaded or f"{n}:latest" in loaded]
+    if not names:
+        return []
+
+    models = {m.model_name: m for m in vars(agent).values() if isinstance(m, OllamaModel)}
+
+    def reload():
+        if not _TURN.acquire(blocking=False):
+            return
+        try:
+            for name in names:
+                print(f"[LIMITS] reloading {name} with {after[name]}")
+                _CLIENT.generate(model=name, keep_alive=0)
+                for _ in range(30):
+                    running = {m.get("model") or m.get("name")
+                               for m in _CLIENT.ps().get("models") or []}
+                    if name not in running and f"{name}:latest" not in running:
+                        break
+                    time.sleep(0.5)
+                if name in models:
+                    models[name].complete("You are a test.", "ping", num_predict=1)
+        except Exception as error:
+            print(f"[LIMITS] reload failed: {error}")
+        finally:
+            _TURN.release()
+
+    threading.Thread(target=reload, daemon=True).start()
+    return names
 
 
 @app.post("/mode")

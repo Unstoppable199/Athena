@@ -5827,6 +5827,50 @@ finally:
     _shutil.rmtree(_tune_dir, ignore_errors=True)
 
 
+# A GPU cap of the whole card forces no layer count.
+_real_hw5, _real_current5 = _rl.hardware, _rl._current
+_rl.hardware = lambda: {"cpu_threads": 16, "ram_gb": 15.3, "vram_gb": 8.0, "gpu": "Test"}
+_om._LAYOUT["probe-full-card"] = (24, 12.0)
+try:
+    _rl._current = {**_rl.DEFAULTS, "vram_gb": 8.0}
+    check("a GPU cap of the whole card leaves Ollama to place layers itself",
+          "num_gpu" not in _om._limit_options("probe-full-card", use_tuning=False))
+    _rl._current = {**_rl.DEFAULTS, "vram_gb": 6.0}
+    check("a lower GPU cap still sets the layer count",
+          "num_gpu" in _om._limit_options("probe-full-card", use_tuning=False))
+finally:
+    _rl.hardware, _rl._current = _real_hw5, _real_current5
+    _om._LAYOUT.pop("probe-full-card", None)
+
+# Save reloads only the loaded models whose options changed.
+class _PsClient:
+    def __init__(self):
+        self.unloaded = []
+
+    def ps(self):
+        # A model is gone once unloaded, so a reload never waits on it.
+        return {"models": [{"model": m} for m in ("a:latest", "b")
+                           if m.split(":")[0] not in self.unloaded]}
+
+    def generate(self, model, keep_alive):
+        self.unloaded.append(model)
+
+
+_real_client5, _real_eff5, _real_agent5 = _om._CLIENT, _webapp._effective_options, _webapp.agent
+_om._CLIENT = _PsClient()
+_webapp._effective_options = lambda: {"a": {"num_thread": 4}, "b": {"num_thread": 8},
+                                      "c": {"num_thread": 2}}
+_webapp.agent = type("_NoModels", (), {})()
+_webapp._TURN.acquire()   # held, so the background reload does nothing
+try:
+    _reloading = _webapp._reload_changed({"a": {"num_thread": 6}, "b": {"num_thread": 8},
+                                          "c": {"num_thread": 6}})
+finally:
+    _webapp._TURN.release()
+    _om._CLIENT, _webapp._effective_options, _webapp.agent = _real_client5, _real_eff5, _real_agent5
+check("Save reloads loaded models whose settings changed, and only those",
+      _reloading == ["a"], f"got: {_reloading}")
+
 # ----------------------------------------------------------------
 print("\n" + "=" * 55)
 print(f"{len(PASS)} passed, {len(FAIL)} failed")

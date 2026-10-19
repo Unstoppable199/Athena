@@ -310,6 +310,13 @@ def _limit_options(model_name, use_tuning: bool = True) -> dict:
 
     tuned_layers = tuned.get("num_gpu")
 
+    # A cap of the whole card caps nothing, and it must not force a layer
+    # count: gpt-oss:20b wrote 22 tok/s at a forced count and 29 with
+    # Ollama placing its own layers.
+    vram_total = resource_limits.hardware().get("vram_gb")
+    if limits.get("vram_gb") and vram_total and limits["vram_gb"] >= vram_total:
+        limits["vram_gb"] = None
+
     if limits.get("vram_gb") or tuned_layers is not None:
         layout = _model_layout(model_name)
 

@@ -811,7 +811,7 @@
     } catch (err) {
       limitsStatus.textContent = "Couldn't reach Athena.";
     }
-    loadBenchmark();
+    await loadBenchmark();
   }
 
   /* ---------------------------------------------------------------
@@ -826,6 +826,7 @@
   const benchStatus = document.getElementById("bench-status");
   const benchRun = document.getElementById("bench-run");
   const benchApply = document.getElementById("bench-apply");
+  let benchData = null;
   const benchWriter = document.getElementById("bench-writer");
   const benchWriterRow = document.getElementById("bench-writer-row");
   const recoThreads = document.getElementById("reco-threads");
@@ -875,19 +876,42 @@
     return row ? row.gen_tps : null;
   }
 
+  /* Undo only while the recommended settings are what is in use: every
+     model's tuning, and each slider at the value Apply sets. Moving a
+     slider away (saved or not) brings Apply back. */
+  function benchMatches() {
+    if (!benchData || !benchData.tuning_matches) return false;
+    const wanted = benchData.recommended_limits || {};
+    return limitRows.every((row) => {
+      const name = row.dataset.limit;
+      if (!(name in wanted)) return true;
+      const on = row.querySelector(".limit-on").checked;
+      return on && Number(row.querySelector(".limit-range").value) === Number(wanted[name]);
+    });
+  }
+
+  function syncBenchButton() {
+    if (!benchData) return;
+    const matches = benchMatches();
+    benchApply.textContent = matches ? "Undo" : "Apply";
+    benchApply.title = matches ? "Back to your previous settings" : "Use the recommended settings";
+    if (!benchRunning && !benchData.error && benchData.step !== "Stopped") {
+      benchStatus.textContent = matches ? "Applied" : "";
+    }
+  }
+
   function renderBenchmark(data) {
+    benchData = data;
     benchRunning = Boolean(data.running);
     const models = (data.results && data.results.models) || {};
-    const applied = data.applied || {};
     const names = Object.keys(models);
-    const anyApplied = Object.keys(applied).length > 0;
 
     benchResults.innerHTML = "";
 
     /* One row per mode, for the model that writes its answers. Ultra
        shows its gatherer and, once measured, its 235B writer. */
     const modes = (data.modes || []).filter((m) => models[m.model] || models[m.writer]);
-    const settingsOf = (name) => (anyApplied ? applied[name] : (models[name] || {}).recommended) || null;
+    const settingsOf = (name) => (models[name] || {}).recommended || null;
     const short = (rec) => rec ? describeSettings(rec) : "-";
 
     if (modes.length) {
@@ -900,9 +924,8 @@
         if (mode.writer && models[mode.writer]) parts.push("writer: " + short(settingsOf(mode.writer)));
 
         const speedSource = mode.writer && models[mode.writer] ? models[mode.writer] : models[mode.model];
-        const inUse = anyApplied && [mode.model, mode.writer].some((n) => n && applied[n]);
 
-        benchResults.appendChild(benchCell(mode.label + (inUse ? " ✓" : ""), "bench-model"));
+        benchResults.appendChild(benchCell(mode.label, "bench-model"));
         benchResults.appendChild(benchCell(parts.join(" · ") || "-", "bench-num"));
         benchResults.appendChild(benchCell(fmtRate(speedSource ? recommendedSpeed(speedSource) : null), "bench-num"));
       }
@@ -917,7 +940,7 @@
     }
 
     /* Inside the tips: the same findings, by mode. */
-    const prefix = anyApplied ? "In use: " : "Best: ";
+    const prefix = "Best: ";
     const byThreads = {};
     const gpuLayers = [];
     for (const mode of modes) {
@@ -935,8 +958,6 @@
     recoGpu.textContent = gpuLayers.length ? prefix + gpuLayers.join("; ") : "";
 
     benchApply.hidden = names.length === 0 || benchRunning;
-    benchApply.textContent = anyApplied ? "Undo" : "Apply";
-    benchApply.title = anyApplied ? "Back to defaults" : "Use these settings (within your caps)";
 
     benchWriterRow.hidden = !data.writer || benchRunning;
     benchRun.textContent = benchRunning ? "Stop" : "Run benchmark";
@@ -947,9 +968,8 @@
       benchStatus.textContent = "Failed: " + data.error;
     } else if (data.step === "Stopped") {
       benchStatus.textContent = "Stopped";
-    } else {
-      benchStatus.textContent = anyApplied ? "Applied" : "";
     }
+    syncBenchButton();
 
     clearInterval(benchPoll);
     benchPoll = benchRunning ? setInterval(loadBenchmark, 2000) : null;
@@ -976,6 +996,7 @@
         return;
       }
       renderBenchmark(data);
+      return data;
     } catch (err) {
       benchStatus.textContent = "Couldn't reach Athena.";
     }
@@ -992,11 +1013,14 @@
   benchApply.addEventListener("click", async () => {
     /* Sent as shown, saved or not, so Apply and Undo start from what is
        on screen; they move only the sliders the benchmark sets. */
-    await postBenchmark("/benchmark/apply", {
+    const data = await postBenchmark("/benchmark/apply", {
       apply: benchApply.textContent === "Apply",
       limits: limitsBody(),
     });
-    loadLimits();
+    await loadLimits();
+    if (data && data.reloading && data.reloading.length) {
+      benchStatus.textContent = "Reloading " + data.reloading.join(", ");
+    }
   });
 
   function limitsBody() {
@@ -1025,7 +1049,10 @@
 
       if (data.ok) {
         renderLimits(data);
-        limitsStatus.textContent = "Saved. Applies when a model next loads.";
+        syncBenchButton();
+        limitsStatus.textContent = data.reloading && data.reloading.length
+          ? "Saved · reloading " + data.reloading.join(", ")
+          : "Saved";
       } else {
         limitsStatus.textContent = data.error || "Those limits weren't accepted.";
       }
@@ -1044,8 +1071,8 @@
   }
 
   for (const row of limitRows) {
-    row.querySelector(".limit-on").addEventListener("change", () => syncLimitRow(row));
-    row.querySelector(".limit-range").addEventListener("input", () => syncLimitRow(row));
+    row.querySelector(".limit-on").addEventListener("change", () => { syncLimitRow(row); syncBenchButton(); });
+    row.querySelector(".limit-range").addEventListener("input", () => { syncLimitRow(row); syncBenchButton(); });
   }
 
   /* Each "i" opens the explanation it names in aria-controls. */
