@@ -122,6 +122,13 @@ The **Limits** button in the header caps how much of the machine Athena's
 models may use. Caps are saved to `workspace/resource_limits.json` and apply
 the next time a model loads.
 
+The panel reads the CPU, RAM and every GPU automatically on Windows, Linux and
+macOS. It uses `nvidia-smi` for NVIDIA cards, the display-adapter registry on
+Windows, `/sys/class/drm` and `lspci` on Linux, and `system_profiler` and
+`sysctl` on macOS. Apple Silicon and integrated graphics are shown as shared
+memory. On a Mac, the GPU's figure is the share of unified memory macOS lets
+the GPU use.
+
 | Cap | Ultra writer (llama.cpp) | Ollama models |
 | --- | --- | --- |
 | GPU memory | `--fit` with a margin that leaves the rest of the free VRAM unused | `num_gpu`, the number of layers kept in VRAM |

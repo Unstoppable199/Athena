@@ -4946,6 +4946,115 @@ finally:
 
 
 # ----------------------------------------------------------------
+# Hardware detection on every platform and GPU vendor
+# ----------------------------------------------------------------
+print("\n--- hardware detection ---")
+
+from services import hardware as _hwmod
+
+_nv = _hwmod.parse_nvidia_csv(
+    "NVIDIA GeForce RTX 4060 Laptop GPU, 8188\nNVIDIA RTX A2000 12GB, 12282\n")
+check("nvidia-smi output gives every NVIDIA card with its memory",
+      [(g["name"], g["vram_gb"], g["shared"]) for g in _nv]
+      == [("NVIDIA GeForce RTX 4060 Laptop GPU", 8.0, False),
+          ("NVIDIA RTX A2000 12GB", 12.0, False)], f"got: {_nv}")
+
+_amd_win = _hwmod.gpu_from_registry({
+    "DriverDesc": "AMD Radeon RX 7900 XTX",
+    "MatchingDeviceId": "PCI\\VEN_1002&DEV_744C&SUBSYS_E4711DA2",
+    "HardwareInformation.qwMemorySize": 25753026560,
+})
+_intel_win = _hwmod.gpu_from_registry({
+    "DriverDesc": "Intel(R) UHD Graphics",
+    "MatchingDeviceId": "PCI\\VEN_8086&DEV_9A49",
+    "HardwareInformation.MemorySize": (134217728).to_bytes(4, "little"),
+})
+check("Windows registry gives AMD cards past 4 GB and marks Intel graphics as shared",
+      _amd_win == {"name": "AMD Radeon RX 7900 XTX", "vendor": "amd",
+                   "vram_gb": 24.0, "shared": False}
+      and _intel_win["vendor"] == "intel" and _intel_win["shared"],
+      f"got: {_amd_win} {_intel_win}")
+check("a lowercase device id still identifies the vendor, so NVIDIA cards aren't listed twice",
+      _hwmod.gpu_from_registry({
+          "DriverDesc": "NVIDIA GeForce RTX 4060 Laptop GPU",
+          "MatchingDeviceId": "pci\\ven_10de&dev_28e0",
+          "HardwareInformation.qwMemorySize": 8589934592,
+      })["vendor"] == "nvidia")
+check("Windows' basic and remote display adapters are not counted as GPUs",
+      _hwmod.gpu_from_registry({"DriverDesc": "Microsoft Basic Display Adapter",
+                                "MatchingDeviceId": "ROOT\\BasicDisplay"}) is None
+      and _hwmod.gpu_from_registry({"DriverDesc": "Microsoft Remote Display Adapter",
+                                    "MatchingDeviceId": "SWD\\RemoteDisplayEnum"}) is None)
+
+_m2 = '{"SPDisplaysDataType": [{"_name": "Apple M2 Pro", "sppci_model": "Apple M2 Pro", ' \
+      '"sppci_cores": "19", "sppci_vendor": "sppci_vendor_Apple"}]}'
+_m2_32 = _hwmod.parse_macos_displays(_m2, 32.0)[0]
+_m2_64 = _hwmod.parse_macos_displays(_m2, 64.0)[0]
+_m2_raised = _hwmod.parse_macos_displays(_m2, 64.0, wired_limit_mb=57344)[0]
+check("Apple Silicon reports the unified memory its GPU may use, marked shared",
+      _m2_32["name"] == "Apple M2 Pro GPU (19-core)" and _m2_32["shared"]
+      and _m2_32["vram_gb"] == 21.3 and _m2_64["vram_gb"] == 48.0
+      and _m2_raised["vram_gb"] == 56.0,
+      f"got: {_m2_32} {_m2_64} {_m2_raised}")
+
+_intel_mac = _hwmod.parse_macos_displays(
+    '{"SPDisplaysDataType": ['
+    '{"sppci_model": "AMD Radeon Pro 5500M", "spdisplays_vram": "8 GB", '
+    '"spdisplays_vendor": "sppci_vendor_amd"}, '
+    '{"sppci_model": "Intel UHD Graphics 630", "spdisplays_vram_shared": "1536 MB", '
+    '"spdisplays_vendor": "sppci_vendor_intel"}]}', 32.0)
+check("Intel Macs report both the dedicated and the integrated GPU",
+      [(g["vendor"], g["vram_gb"], g["shared"]) for g in _intel_mac]
+      == [("amd", 8.0, False), ("intel", 1.5, True)], f"got: {_intel_mac}")
+
+_drm = Path(_tempfile.mkdtemp())
+try:
+    (_drm / "card0" / "device").mkdir(parents=True)
+    (_drm / "card0" / "device" / "vendor").write_text("0x1002\n")
+    (_drm / "card0" / "device" / "mem_info_vram_total").write_text("17163091968\n")
+    (_drm / "card0" / "device" / "uevent").write_text(
+        "DRIVER=amdgpu\nPCI_SLOT_NAME=0000:03:00.0\n")
+    (_drm / "card1" / "device").mkdir(parents=True)
+    (_drm / "card1" / "device" / "vendor").write_text("0x8086\n")
+    (_drm / "card0-HDMI-A-1").mkdir()
+    _linux = _hwmod.read_linux_drm(
+        _drm, names={"0000:03:00.0": "Advanced Micro Devices Navi 21 [Radeon RX 6800]"})
+    check("Linux sysfs gives AMD VRAM, lspci names, and skips connector entries",
+          [(g["name"], g["vendor"], g["vram_gb"], g["shared"]) for g in _linux]
+          == [("Advanced Micro Devices Navi 21 [Radeon RX 6800]", "amd", 16.0, False),
+              ("INTEL GPU", "intel", None, True)], f"got: {_linux}")
+finally:
+    _shutil.rmtree(_drm, ignore_errors=True)
+
+check("the primary GPU is the largest with its own memory, else the largest shared",
+      _hwmod.pick_primary([_intel_win, _amd_win]) is _amd_win
+      and _hwmod.pick_primary([_m2_32]) is _m2_32
+      and _hwmod.pick_primary([]) is None)
+
+_real_free = _rl.free_vram_gb
+_rl.free_vram_gb = lambda: None
+try:
+    _mac_args, _mac_notes = _rl.llama_server_args(
+        {**_rl.DEFAULTS, "vram_gb": 16}, hw={"vram_gb": 21.3, "cpu_threads": 12})
+    _none_args, _none_notes = _rl.llama_server_args(
+        {**_rl.DEFAULTS, "vram_gb": 4}, hw={"vram_gb": None, "cpu_threads": 4})
+finally:
+    _rl.free_vram_gb = _real_free
+check("where free GPU memory can't be read, the cap is measured against the total",
+      "--fit-target" in _mac_args and _mac_args[_mac_args.index("--fit-target") + 1] == "5427"
+      and not _mac_notes, f"got: {_mac_args} {_mac_notes}")
+check("with no GPU at all, the GPU cap is skipped with a note",
+      "--fit" not in _none_args and any("no GPU" in n for n in _none_notes),
+      f"got: {_none_args} {_none_notes}")
+
+_live = _hwmod.hardware()
+check("this machine's hardware is read without errors",
+      _live["cpu_threads"] >= 1 and isinstance(_live["gpus"], list)
+      and set(_live) >= {"cpu", "cpu_threads", "ram_gb", "gpus", "gpu", "vram_gb"},
+      f"got: {_live}")
+
+
+# ----------------------------------------------------------------
 print("\n" + "=" * 55)
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

@@ -48,6 +48,9 @@ import sys
 from functools import lru_cache
 
 from config import LIMIT_DEFAULTS, WORKSPACE_DIR
+# Imported by name so callers (and tests) can reach them as
+# resource_limits.hardware and resource_limits.free_vram_gb.
+from services.hardware import free_vram_gb, hardware
 
 
 LIMITS_FILE = WORKSPACE_DIR / "resource_limits.json"
@@ -65,81 +68,6 @@ MIN_RAM_GB = 2.0
 MIN_VRAM_GB = 1.0
 
 _current = None
-
-
-# ----------------------------------------------------------------
-# Hardware
-# ----------------------------------------------------------------
-
-def _total_ram_gb():
-    if sys.platform == "win32":
-
-        class MemoryStatus(ctypes.Structure):
-            _fields_ = [
-                ("dwLength", ctypes.c_ulong),
-                ("dwMemoryLoad", ctypes.c_ulong),
-                ("ullTotalPhys", ctypes.c_ulonglong),
-                ("ullAvailPhys", ctypes.c_ulonglong),
-                ("ullTotalPageFile", ctypes.c_ulonglong),
-                ("ullAvailPageFile", ctypes.c_ulonglong),
-                ("ullTotalVirtual", ctypes.c_ulonglong),
-                ("ullAvailVirtual", ctypes.c_ulonglong),
-                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-            ]
-
-        status = MemoryStatus()
-        status.dwLength = ctypes.sizeof(MemoryStatus)
-
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            return round(status.ullTotalPhys / 1024 ** 3, 1)
-
-        return None
-
-    try:
-        return round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1024 ** 3, 1)
-    except (ValueError, OSError, AttributeError):
-        return None
-
-
-def _nvidia_smi(query: str):
-    """First GPU's answer to an nvidia-smi query, or None without one."""
-
-    try:
-        output = subprocess.run(
-            ["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-    line = output.strip().splitlines()[0] if output.strip() else ""
-    return [part.strip() for part in line.split(",")] if line else None
-
-
-@lru_cache(maxsize=1)
-def hardware() -> dict:
-    """What this machine has, for the interface and for validation."""
-
-    gpu = _nvidia_smi("name,memory.total")
-
-    return {
-        "cpu_threads": os.cpu_count() or 1,
-        "ram_gb": _total_ram_gb(),
-        "gpu": gpu[0] if gpu else None,
-        "vram_gb": round(float(gpu[1]) / 1024, 1) if gpu else None,
-    }
-
-
-def free_vram_gb():
-    """VRAM free right now, which is what --fit measures against."""
-
-    free = _nvidia_smi("memory.free")
-
-    try:
-        return float(free[0]) / 1024 if free else None
-    except ValueError:
-        return None
 
 
 # ----------------------------------------------------------------
@@ -274,8 +202,14 @@ def llama_server_args(limits: dict, base_args: str = "", hw: dict = None,
     if limits.get("vram_gb"):
         free = free_vram if free_vram is not None else free_vram_gb()
 
+        # Free memory can only be read for some GPUs (NVIDIA anywhere,
+        # AMD on Linux). Elsewhere the cap is measured against the
+        # total, which is right unless other programs hold GPU memory.
         if free is None:
-            notes.append("GPU cap not applied: nvidia-smi is unavailable.")
+            free = hw.get("vram_gb")
+
+        if free is None:
+            notes.append("GPU cap not applied: no GPU was detected.")
         else:
             # --fit leaves this much of the currently free memory unused.
             margin = max(256, int((free - limits["vram_gb"]) * 1024))

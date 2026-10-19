@@ -725,10 +725,18 @@
     const limits = data.limits || {};
     const ceilings = limitCeilings(hw);
 
-    document.getElementById("limits-hw").textContent =
-      (hw.gpu ? hw.gpu + " (" + hw.vram_gb + " GB)" : "No NVIDIA GPU detected") +
-      " · " + hw.cpu_threads + " CPU threads" +
-      (hw.ram_gb ? " · " + hw.ram_gb + " GB RAM" : "");
+    /* Every GPU found, with how much memory a model could use on it.
+       "shared" marks graphics that borrow system RAM - Apple Silicon
+       and most integrated chips - rather than having their own. */
+    const gpus = (hw.gpus || []).map((g) =>
+      g.vram_gb ? g.name + " (" + g.vram_gb + " GB" + (g.shared ? " shared" : "") + ")"
+                : g.name);
+
+    document.getElementById("limits-hw").textContent = [
+      gpus.length ? gpus.join(", ") : "No GPU detected",
+      (hw.cpu ? hw.cpu + ", " : "") + hw.cpu_threads + " threads",
+      hw.ram_gb ? hw.ram_gb + " GB RAM" : null,
+    ].filter(Boolean).join(" · ");
 
     for (const row of limitRows) {
       const name = row.dataset.limit;
