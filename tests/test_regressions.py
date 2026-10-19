@@ -5545,7 +5545,8 @@ _bench_json = _bjson.dumps([
 _rows = _bench.parse_llama_bench("build info...\n" + _bench_json)
 check("llama-bench JSON is read even after other output",
       len(_rows) == 6 and _rows[4] == {"threads": 16, "ubatch": 512, "flash_attn": True, "cores": None,
-                                       "ram_gb": None, "n_prompt": 0, "n_gen": 16, "tps": 0.18})
+                                       "ram_gb": None, "n_prompt": 0, "n_gen": 16, "tps": 0.18,
+                                       "tps_stddev": None})
 # Writing chose flash attention on, so the batch comes from reading runs
 # with it on (2048 at 21 tok/s), not from the faster run with it off.
 check("the writer's threads and flash attention come from writing, its batch from reading",
@@ -5656,6 +5657,61 @@ finally:
     _bench.bench_ollama = _real_bo
 check("a single slow run is measured again rather than ending the step down",
       _flaky_out["recommended"]["threads"] == 4, f"got: {_flaky_out['recommended']}")
+from services import telemetry as _tel
+_tp = _tel.parse_typeperf('"10/19/2026 23:23:52.572","10.64","668381.42","4871.000000"')
+_nv = _tel.parse_nvidia("2026/10/19 23:23:52.195, 11, 104, 18.09, 49")
+check("hardware samples are read with their own timestamps",
+      _tp and _tp[1] == {"cpu_pct": 10.64, "disk_read_bps": 668381.42, "ram_free_mb": 4871.0}
+      and _nv and _nv[1] == {"gpu_pct": 11.0, "vram_mb": 104.0, "power_w": 18.09, "gpu_temp_c": 49.0}
+      and _tel.parse_typeperf("Exiting, please wait...") is None)
+_sum = _tel.summarise([(1.0, {"gpu_pct": 10.0}), (2.0, {"gpu_pct": 30.0}), (9.0, {"gpu_pct": 99.0})], 0.5, 2.5)
+check("each run's hardware use covers only its own time",
+      _sum["gpu_pct_avg"] == 20.0 and _sum["gpu_pct_max"] == 30.0 and _sum["samples"] == 2)
+
+# The writer's stages, with llama-bench faked: speed by threads, cores, RAM.
+_wcalls = []
+
+
+def _fake_llama_bench(command, ram_gb=None, cores=None):
+    threads = int(command[command.index("-t") + 1])
+    flash = command[command.index("-fa") + 1]
+    n_prompt = int(command[command.index("-p") + 1])
+    _wcalls.append((threads, flash, cores, ram_gb, n_prompt))
+    rows = []
+    for fa in flash.split(","):
+        if n_prompt:
+            ub = int(command[command.index("-ub") + 1])
+            tps = {2048: 30.0, 512: 20.0}[ub]
+            rows.append({"threads": threads, "ubatch": ub, "flash_attn": fa == "on", "cores": cores,
+                         "ram_gb": ram_gb, "n_prompt": n_prompt, "n_gen": 0, "tps": tps})
+        else:
+            tps = {16: 0.20, 12: 0.21, 8: 0.21, 6: 0.15, 4: 0.12}[threads]
+            if cores is not None:
+                tps = 0.21 if cores >= 12 else 0.10
+            if ram_gb is not None:
+                tps = 0.21 if ram_gb >= 11.5 else 0.05
+            if fa == "off":
+                tps -= 0.02
+            rows.append({"threads": threads, "ubatch": 512, "flash_attn": fa == "on", "cores": cores,
+                         "ram_gb": ram_gb, "n_prompt": 0, "n_gen": 16, "tps": tps})
+    return rows
+
+
+_wr = _bench.BenchmarkRunner()
+_wr.state = {"running": True, "step": "", "done": 0, "total": 0, "error": None}
+_wr._run_llama_bench = _fake_llama_bench
+_wrows = _wr._bench_writer({"label": "W", "exe": r"C:\x\llama-server.exe", "model_path": "m.gguf"},
+                           {"cpu_threads": 16, "cpu_physical": 8, "ram_gb": 15.3},
+                           [16, 12, 8, 6, 4])
+check("the writer is stepped down through threads, cores and RAM, then batch",
+      _bench.recommend_writer(_wrows) == {"threads": 8, "flash_attn": True, "cores": 12,
+                                          "ram_gb": 11.5, "ubatch": 2048},
+      f"got: {_bench.recommend_writer(_wrows)}")
+check("the writer's slowdowns are confirmed before stopping",
+      [c[0] for c in _wcalls if c[2] is None and c[3] is None and not c[4]] == [16, 12, 8, 6, 6]
+      and [c[2] for c in _wcalls if c[2] is not None and c[3] is None] == [12, 8, 8]
+      and [c[3] for c in _wcalls if c[3] is not None] == [11.5, 7.5, 7.5])
+
 check("GPU memory steps go 1 GB at a time from what fits, never the whole card",
       _bench.vram_steps(12.0, 8.0)[0] == 7.5 and _bench.vram_steps(12.0, 8.0)[1] == 6.5
       and _bench.vram_steps(None, 8.0) == []

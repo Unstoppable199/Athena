@@ -34,6 +34,11 @@ wrote 16 tok/s with 4 threads and 13.5 with 16, since a model split
 between GPU and CPU is limited by memory bandwidth. So the step down
 carries on while speed holds, and stops only once it falls.
 
+Every run is also logged in full - the question, the answer, load,
+reading and writing times, token counts, and the GPU, CPU, disk and RAM
+use while it ran - to workspace/benchmark_runs/<time>/runs.jsonl, with
+a once-a-second hardware timeline beside it (services/telemetry.py).
+
 Results are kept in the workspace and shown in the Limits panel. They
 change nothing until the user presses Apply (see services/tuning.py).
 """
@@ -50,15 +55,17 @@ from config import WORKSPACE_DIR
 import math
 
 from services import runner_limits
+from services.telemetry import Telemetry
 from services.resource_limits import (MIN_CPU_THREADS, MIN_RAM_GB, MIN_VRAM_GB,
                                       apply_ram_cap, full_gpu_gb, gpu_layers)
 
 
 RESULTS_FILE = WORKSPACE_DIR / "benchmark.json"
+RUNS_DIR = WORKSPACE_DIR / "benchmark_runs"
 
-# Tokens written per measurement: enough for a stable rate, few enough
-# that a CPU-bound model still finishes in seconds.
-GEN_TOKENS = 64
+# Tokens written per measurement. 64 finished in about a second on the
+# small models, too short for a stable rate; 256 takes 3-10 seconds.
+GEN_TOKENS = 256
 
 # Slower than the fastest by more than this counts as slowing down;
 # within it, the lighter setting is preferred.
@@ -75,7 +82,7 @@ RAM_FRACTIONS = (0.75, 0.5, 0.25)
 # A prompt of a few hundred tokens: long enough to measure reading
 # speed, written for this purpose.
 PROMPT = (
-    "Read the following notes and summarise them in three sentences.\n\n"
+    "Read the following notes, then write a detailed report on them of about 300 words.\n\n"
     "The community garden on Elm Street began as an empty lot behind the "
     "library. Volunteers cleared the rubble over two summers, built twelve "
     "raised beds from reclaimed timber, and laid a gravel path wide enough "
@@ -244,6 +251,7 @@ def parse_llama_bench(text: str) -> list:
             "n_prompt": item.get("n_prompt") or 0,
             "n_gen": item.get("n_gen") or 0,
             "tps": item.get("avg_ts"),
+            "tps_stddev": item.get("stddev_ts"),
         })
 
     return rows
@@ -471,27 +479,52 @@ def bench_ollama(client, model: str, overrides: dict, base_options: dict,
 
     # Loads the model with these options (each of them restarts Ollama's
     # runner), so the measured call below includes no loading time.
-    client.chat(model=model, messages=[{"role": "user", "content": "hi"}],
-                options={**options, "num_predict": 1}, keep_alive="5m", **extra)
+    loaded = client.chat(model=model, messages=[{"role": "user", "content": "hi"}],
+                         options={**options, "num_predict": 1}, keep_alive="5m", **extra)
 
     if runner:
         limit_runner(runner)
+
+    question = f"Run {time.time_ns()}.\n{PROMPT}"
+    started = time.time()
 
     # A different first line for each run, so the prompt is read afresh
     # rather than served from the cache of a previous run.
     response = client.chat(
         model=model,
-        messages=[{"role": "user", "content": f"Run {time.time_ns()}.\n{PROMPT}"}],
+        messages=[{"role": "user", "content": question}],
         options={**options, "num_predict": GEN_TOKENS},
         # Unloaded straight after, so the next measurement starts clean.
         keep_alive=0,
         **extra,
     )
 
+    ended = time.time()
+
     def rate(count, nanoseconds):
         return round(count / (nanoseconds / 1e9), 2) if count and nanoseconds else None
 
+    def seconds(nanoseconds):
+        return round(nanoseconds / 1e9, 3) if nanoseconds else None
+
+    details = {
+        "question": question,
+        "answer": (response.get("message") or {}).get("content", ""),
+        "options": options,
+        "runner": runner or {},
+        "load_seconds": seconds((loaded or {}).get("load_duration")),
+        "prompt_tokens": response.get("prompt_eval_count"),
+        "prompt_seconds": seconds(response.get("prompt_eval_duration")),
+        "output_tokens": response.get("eval_count"),
+        "output_seconds": seconds(response.get("eval_duration")),
+        "total_seconds": seconds(response.get("total_duration")),
+        "wall_seconds": round(ended - started, 3),
+        "started": started,
+        "ended": ended,
+    }
+
     return {
+        "details": details,
         "threads": overrides.get("num_thread"),
         "num_gpu": overrides.get("num_gpu"),
         "num_batch": overrides.get("num_batch"),
@@ -539,8 +572,38 @@ class BenchmarkRunner:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._process = None
+        self._telemetry = None
+        self._log_file = None
+        self.log_dir = None
         self.state = {"running": False, "step": "", "done": 0, "total": 0,
                       "error": None, "started_at": None}
+
+    def record(self, entry: dict, start: float = None, end: float = None):
+        """Append one entry to this run's log, with the hardware use
+        between `start` and `end` when given."""
+
+        if self._log_file is None:
+            return
+        if self._telemetry is not None and start is not None and end is not None:
+            entry["hardware"] = self._telemetry.summary(start, end)
+        self._log_file.write(json.dumps({"logged_at": time.time(), **entry}) + "\n")
+        self._log_file.flush()
+
+    def open_log(self):
+        """A fresh directory, log and hardware timeline for this run."""
+
+        self.log_dir = RUNS_DIR / datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self._log_file = open(self.log_dir / "runs.jsonl", "a", encoding="utf-8")
+        self._telemetry = Telemetry(self.log_dir / "telemetry.csv").start()
+
+    def close_log(self):
+        if self._telemetry is not None:
+            self._telemetry.stop()
+            self._telemetry = None
+        if self._log_file is not None:
+            self._log_file.close()
+            self._log_file = None
 
     @property
     def running(self) -> bool:
@@ -598,12 +661,20 @@ class BenchmarkRunner:
             self._check_stop()
             self.state["step"] = f"{model}: {label}"
             result = None
+            started = time.time()
             try:
                 result = bench_ollama(client, model, overrides, base_options(model), runner)
+                details = result.pop("details", {})
                 result.update(stage=stage, **(note or {}))
                 configs.append(result)
+                self.record({"kind": "ollama", "model": model, "stage": stage, "step": label,
+                             **{k: v for k, v in result.items() if k != "stage"}, **details},
+                            details.get("started"), details.get("ended"))
             except Exception as error:
                 print(f"[BENCHMARK] {model} ({label}) failed: {error}")
+                self.record({"kind": "ollama", "model": model, "stage": stage, "step": label,
+                             "settings": overrides, "runner": runner or {}, "error": str(error)},
+                            started, time.time())
             self.state["done"] += 1
             return result
 
@@ -719,6 +790,7 @@ class BenchmarkRunner:
         """
 
         log = open(WORKSPACE_DIR / "llama-bench.log", "ab")
+        started = time.time()
         try:
             self._process = subprocess.Popen(
                 command, stdout=subprocess.PIPE, stderr=log,
@@ -742,6 +814,11 @@ class BenchmarkRunner:
         for row in rows:
             row["ram_gb"] = ram_gb
             row["cores"] = cores
+        ended = time.time()
+        self.record({"kind": "llama-bench", "step": self.state.get("step"),
+                     "command": [str(c) for c in command], "cores": cores, "ram_gb": ram_gb,
+                     "wall_seconds": round(ended - started, 1), "rows": rows,
+                     "started": started, "ended": ended}, started, ended)
         return rows
 
     def _bench_writer(self, writer, hardware, threads) -> list:
@@ -831,12 +908,23 @@ class BenchmarkRunner:
         measured = dict(results.get("models") or {})
 
         try:
+            self.open_log()
+            self.state["log_dir"] = str(self.log_dir)
+            self.record({"kind": "start", "hardware_info": hardware, "models": list(models),
+                         "writer": (writer or {}).get("label") if include_writer else None})
+
             if hold:
                 hold()
 
             for model in models:
                 measured[model] = self._bench_model(client, model, threads, base_options, layout,
                                                     hardware)
+
+            # Kept before the writer's long run, so a failure there can't
+            # lose these.
+            if models:
+                _save_results({**results, "run_at": datetime.now().isoformat(timespec="minutes"),
+                               "models": measured})
 
             if include_writer and writer:
                 self._check_stop()
@@ -862,6 +950,8 @@ class BenchmarkRunner:
                 "models": measured,
             }
             _save_results(results)
+            self.record({"kind": "finish", "recommended": {
+                name: data.get("recommended") for name, data in measured.items()}})
             self.state["done"] = self.state["total"]
             self.state["step"] = "Finished"
 
@@ -875,6 +965,7 @@ class BenchmarkRunner:
 
         finally:
             self._process = None
+            self.close_log()
             self.state["running"] = False
             # Leave nothing loaded with benchmark settings.
             if client is not None:
