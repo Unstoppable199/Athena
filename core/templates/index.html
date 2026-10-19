@@ -190,8 +190,8 @@
   }
 
   .icon-btn {
-    width: 46px;      /* SIZE: sound button. Change both together. */
-    height: 46px;
+    width: 50px;      /* SIZE: sound button. Change both together. */
+    height: 50px;
     border-radius: 50%;
     border: 1px solid var(--border);
     background: var(--panel);
@@ -216,14 +216,14 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    height: 46px;          /* SIZE: matches the round header buttons */
-    padding: 0 18px;
+    height: 50px;          /* SIZE: matches the round header buttons */
+    padding: 0 20px;
     border-radius: 999px;
     border: 1px solid var(--border);
     background: var(--panel);
     color: var(--muted);
     font-family: var(--font-mono);
-    font-size: 18px;       /* SIZE: the words on the header buttons */
+    font-size: 21px;       /* SIZE: the words on the header buttons */
     cursor: pointer;
     white-space: nowrap;
     flex-shrink: 0;
@@ -232,8 +232,8 @@
   }
 
   .text-btn svg {
-    width: 20px;           /* SIZE: the icon on the header buttons */
-    height: 20px;
+    width: 22px;           /* SIZE: the icon on the header buttons */
+    height: 22px;
     display: block;
   }
 
@@ -319,20 +319,20 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
-    font-size: 19px;      /* SIZE: text in the limits panel */
+    font-size: 21px;      /* SIZE: text in the limits panel */
   }
 
   .limits-hw {
     margin: 0;
     color: var(--muted);
-    font-size: 17px;      /* SIZE: explanations in the limits panel */
+    font-size: 18px;      /* SIZE: the hardware line in the limits panel */
     line-height: 1.5;
   }
 
   .limits-notes {
     margin: 0;
     color: var(--danger);
-    font-size: 17px;
+    font-size: 18px;
     line-height: 1.5;
     white-space: pre-line;
   }
@@ -342,7 +342,7 @@
   .limits-section {
     margin-top: 4px;
     font-family: var(--font-mono);
-    font-size: 15px;
+    font-size: 16px;
     letter-spacing: 0.04em;
     text-transform: uppercase;
     color: var(--muted);
@@ -350,7 +350,9 @@
 
   .limit-row {
     display: grid;
-    grid-template-columns: 230px 1fr 120px;
+    /* SIZE: name, slider, value. The slider is a fixed, modest width;
+       the name takes whatever is left. */
+    grid-template-columns: 1fr 170px 130px;
     align-items: center;
     gap: 12px;
   }
@@ -374,8 +376,8 @@
   .limit-name .limits-section { margin-top: 0; }
 
   .info-btn {
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     flex-shrink: 0;
     border: 1px solid var(--border);
     border-radius: 50%;
@@ -383,7 +385,7 @@
     color: var(--muted);
     font-family: Georgia, serif;
     font-style: italic;
-    font-size: 14px;
+    font-size: 15px;
     line-height: 1;
     cursor: pointer;
   }
@@ -403,7 +405,7 @@
     background: var(--panel);
     border-radius: 8px;
     color: var(--muted);
-    font-size: 16px;
+    font-size: 18px;
     line-height: 1.5;
   }
 
@@ -413,15 +415,15 @@
   .limit-row input[type="range"]:disabled { opacity: 0.35; }
   .limit-row input[type="checkbox"], .limit-toggle input {
     accent-color: var(--accent);
-    width: 20px;
-    height: 20px;
+    width: 22px;
+    height: 22px;
     flex-shrink: 0;
   }
 
   .limit-value {
     text-align: right;
     font-family: var(--font-mono);
-    font-size: 17px;
+    font-size: 19px;
     color: var(--muted);
     white-space: nowrap;
   }
@@ -433,11 +435,11 @@
     gap: 14px;
   }
 
-  #limits-status { color: var(--muted); font-size: 17px; }
+  #limits-status { color: var(--muted); font-size: 18px; }
 
   @media (max-width: 640px) {
     #limits-panel { right: 16px; }
-    .limit-row { grid-template-columns: 1fr 100px; }
+    .limit-row { grid-template-columns: 1fr 110px; }
     .limit-row .limit-name { grid-column: 1 / -1; }
   }
 
@@ -462,7 +464,7 @@
     padding: 14px 16px;
     border-bottom: 1px solid var(--border);
     font-family: var(--font-mono);
-    font-size: 18px;      /* SIZE: panel headings */
+    font-size: 19px;      /* SIZE: panel headings */
     letter-spacing: 0.04em;
     text-transform: uppercase;   /* reads as a heading, not a row */
     color: var(--muted);
@@ -515,7 +517,7 @@
 
   .history-item .title {
     display: block;
-    font-size: 21px;      /* SIZE: conversation titles in the list */
+    font-size: 23px;      /* SIZE: conversation titles in the list */
     color: var(--text);
     white-space: nowrap;
     overflow: hidden;
@@ -527,7 +529,7 @@
   .history-item .when {
     display: block;
     font-family: var(--font-mono);
-    font-size: 17px;      /* SIZE: the "3 messages - 2 hours ago" line */
+    font-size: 18px;      /* SIZE: the "3 messages - 2 hours ago" line */
     color: var(--muted);
     margin-top: 4px;
   }
@@ -1130,49 +1132,120 @@
   textarea:focus { outline: none; }
   textarea::placeholder { color: var(--muted); }
 
-  /* The mode picker, inside the input bar to the left of send. Styled
-     to disappear into the bar rather than compete with the button. */
-  #mode-select {
-    appearance: none;
-    -webkit-appearance: none;
-    background: transparent;
-    border: none;
-    color: var(--muted);
-    font-family: var(--font-mono);
-    font-size: 19px;         /* SIZE: the mode name (Careful/Quick/Tutor) */
-    cursor: pointer;
+  /* The mode picker, inside the input bar to the left of send. The
+     button stays quiet so it does not compete with send; the menu it
+     opens is where the modes are actually explained. A native <select>
+     could only show one word per mode, in an operating-system menu
+     that ignored the page's colours. */
+  .mode-picker {
+    position: relative;
     flex-shrink: 0;
-    padding: 0 22px 0 6px;   /* right padding leaves room for the arrow */
-    margin-bottom: 15px;     /* lifts it level with the send button */
-
-    /* The little arrow, drawn with two gradients so no image is used. */
-    background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
-                      linear-gradient(135deg, var(--muted) 50%, transparent 50%);
-    background-position: calc(100% - 11px) 60%, calc(100% - 6px) 60%;
-    background-size: 5px 5px, 5px 5px;
-    background-repeat: no-repeat;
+    margin-bottom: 8px;      /* lifts it level with the send button */
   }
 
-  #mode-select:hover { color: var(--text); }
-
-  /* The items in the open dropdown. These need setting explicitly as
-     well as color-scheme above: the list is an operating-system menu,
-     and it does not inherit the colours of the control it drops from. */
-  #mode-select option {
+  #mode-button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 44px;
+    padding: 0 14px 0 16px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
     background: var(--panel-raised);
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 19px;         /* SIZE: the mode name on the button */
+    cursor: pointer;
+    transition: color .15s ease, border-color .15s ease, background .15s ease;
+  }
+
+  #mode-button svg { width: 18px; height: 18px; transition: transform .15s ease; }
+  #mode-button[aria-expanded="true"] svg { transform: rotate(180deg); }
+
+  #mode-button:hover, #mode-button[aria-expanded="true"] {
     color: var(--text);
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  #mode-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+  /* Greyed out while a model is loading or a reply is running, so it
+     cannot be changed mid-load or under a turn that is still using it. */
+  #mode-button:disabled { opacity: 0.45; cursor: wait; }
+
+  /* Opens upward: the bar sits at the bottom of the window. */
+  #mode-menu {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 14px);
+    width: 460px;            /* SIZE: width of the mode menu */
+    max-width: calc(100vw - 32px);
+    /* Never taller than the room above the input bar. */
+    max-height: calc(100vh - var(--header-h, 90px) - var(--footer-h, 150px) - 24px);
+    overflow-y: auto;
+    padding: 8px;
+    background: var(--panel-raised);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5);
+    z-index: 30;
+    animation: rise 0.14s ease-out;
+  }
+
+  #mode-menu[hidden] { display: none; }
+
+  @keyframes rise {
+    from { opacity: 0; transform: translateY(6px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+
+  .mode-option {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 4px 14px;
+    width: 100%;
+    padding: 14px 16px;
+    border: none;
+    border-left: 3px solid transparent;
+    border-radius: 12px;
+    background: none;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
     font-family: var(--font-body);
   }
 
-  #mode-select:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 3px;
-    border-radius: 6px;
+  .mode-option:hover, .mode-option:focus-visible {
+    background: var(--panel);
+    border-left-color: var(--border);
+    outline: none;
   }
 
-  /* Greyed out while a model is loading, so it cannot be changed twice
-     at once - a second switch mid-load would fight the first. */
-  #mode-select:disabled { opacity: 0.45; cursor: wait; }
+  .mode-option[aria-selected="true"] {
+    background: var(--accent-soft);
+    border-left-color: var(--accent);
+  }
+
+  .mode-option .mode-name {
+    font-size: 21px;         /* SIZE: mode names in the menu */
+    font-weight: 600;
+  }
+
+  .mode-option .mode-model {
+    align-self: center;
+    font-family: var(--font-mono);
+    font-size: 15px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .mode-option .mode-blurb {
+    grid-column: 1 / -1;
+    font-size: 17px;         /* SIZE: mode descriptions in the menu */
+    line-height: 1.4;
+    color: var(--muted);
+  }
 
   /* The send button is an arrow, not the word "Send", so it is square:
      width and height must match to stay a circle. */
@@ -1602,7 +1675,9 @@
     .footer-inner { width: 100%; }   /* full width - no room to narrow it */
     textarea { font-size: 17px; padding: 8px 0; }
     #inputbar { padding: 6px 6px 6px 12px; gap: 8px; }
-    #mode-select { font-size: 13px; margin-bottom: 9px; padding-right: 18px; }
+    .mode-picker { margin-bottom: 2px; }
+    #mode-button { height: 36px; padding: 0 10px 0 12px; font-size: 14px; }
+    #mode-menu { right: -50px; }
     #send { width: 38px; height: 38px; font-size: 16px; }
     .hint { font-size: 13px; }
     .hint kbd { font-size: 12px; }
@@ -1944,8 +2019,20 @@
       <div id="inputbar">
         <textarea id="input" rows="1" aria-label="Message Athena"
                   placeholder="Talk to Athena..."></textarea>
-        <select id="mode-select" aria-label="Response mode"
-                title="How Athena answers"></select>
+        <!-- The mode picker: the current mode's name, opening a menu
+             above the bar that describes every mode and its model. -->
+        <div class="mode-picker">
+          <button id="mode-button" type="button" aria-haspopup="listbox"
+                  aria-expanded="false" aria-controls="mode-menu"
+                  title="How Athena answers">
+            <span id="mode-current">Mode</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M6 15l6-6 6 6" fill="none" stroke="currentColor"
+                    stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <div id="mode-menu" role="listbox" aria-label="Response mode" hidden></div>
+        </div>
         <!-- One button, two jobs: it sends, and while a reply is
              running it stops it. The same control rather than a second
              one beside it, because the stop is only ever wanted in

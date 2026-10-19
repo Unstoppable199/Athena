@@ -49,7 +49,12 @@
      message afterwards just looks slow for no visible reason.
      --------------------------------------------------------------- */
 
-  const modeSelect = document.getElementById("mode-select");
+  const modeButton = document.getElementById("mode-button");
+  const modeMenu = document.getElementById("mode-menu");
+  const modeCurrent = document.getElementById("mode-current");
+
+  /* The modes as /modes described them: name, label, blurb, model. */
+  let modes = [];
   let currentMode = localStorage.getItem("athena-mode") || "";
 
   /* True only while a model is being swapped. Checked in send() as
@@ -78,15 +83,7 @@
       const res = await fetch("/modes");
       const data = await res.json();
 
-      modeSelect.innerHTML = "";
-
-      for (const mode of data.modes) {
-        const option = document.createElement("option");
-        option.value = mode.name;
-        option.textContent = mode.label;
-        option.title = mode.blurb + "  (" + mode.model + ")";
-        modeSelect.appendChild(option);
-      }
+      modes = data.modes;
 
       /* The server is the authority on what is actually loaded. A
          stored choice is only applied if it differs, so a stale value
@@ -105,40 +102,86 @@
         currentMode = data.current;
       }
 
-      modeSelect.value = currentMode;
-      fitModeWidth();
+      renderModes();
 
     } catch (err) {
-      modeSelect.style.display = "none";
+      modeButton.parentElement.style.display = "none";
     }
   }
 
-  /* A dropdown is normally as wide as its LONGEST option, so picking
-     "Fast" still left a gap the width of "Balanced" before the arrow.
-     The selected label is measured in the picker's own font and the
-     width set to match, so the arrow sits right after the word. */
-  function fitModeWidth() {
-    const ruler = document.createElement("span");
-    const style = getComputedStyle(modeSelect);
+  /* The button shows the current mode; the menu lists every mode with
+     what it is for and which model answers, the current one marked. */
+  function renderModes() {
+    const current = modes.find((m) => m.name === currentMode);
+    modeCurrent.textContent = current ? current.label : currentMode;
 
-    ruler.textContent =
-      modeSelect.options[modeSelect.selectedIndex]?.textContent || "";
-    ruler.style.cssText =
-      "position:absolute;visibility:hidden;white-space:pre;" +
-      "font-family:" + style.fontFamily + ";" +
-      "font-size:" + style.fontSize + ";" +
-      "font-weight:" + style.fontWeight + ";" +
-      "letter-spacing:" + style.letterSpacing + ";";
+    modeMenu.innerHTML = "";
 
-    document.body.appendChild(ruler);
+    for (const mode of modes) {
+      const option = document.createElement("button");
+      option.type = "button";
+      option.className = "mode-option";
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", String(mode.name === currentMode));
+      option.dataset.mode = mode.name;
 
-    /* The text, plus the padding already set in the CSS - that is what
-       leaves room for the arrow drawn on the right. */
-    const padding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
-    modeSelect.style.width = Math.ceil(ruler.offsetWidth + padding) + "px";
+      const name = document.createElement("span");
+      name.className = "mode-name";
+      name.textContent = mode.label;
 
-    ruler.remove();
+      const model = document.createElement("span");
+      model.className = "mode-model";
+      model.textContent = mode.model;
+
+      const blurb = document.createElement("span");
+      blurb.className = "mode-blurb";
+      blurb.textContent = mode.blurb;
+
+      option.append(name, model, blurb);
+      option.addEventListener("click", () => {
+        showModeMenu(false);
+        modeButton.focus();
+        if (mode.name !== currentMode) applyMode(mode.name, true);
+      });
+
+      modeMenu.appendChild(option);
+    }
   }
+
+  function showModeMenu(open) {
+    modeMenu.hidden = !open;
+    modeButton.setAttribute("aria-expanded", String(open));
+
+    if (open) {
+      const selected = modeMenu.querySelector('[aria-selected="true"]')
+        || modeMenu.firstElementChild;
+      if (selected) selected.focus();
+    }
+  }
+
+  modeButton.addEventListener("click", () => showModeMenu(modeMenu.hidden));
+
+  /* Arrow keys move through the modes, Escape closes without changing. */
+  modeMenu.addEventListener("keydown", (e) => {
+    const options = Array.from(modeMenu.querySelectorAll(".mode-option"));
+    const index = options.indexOf(document.activeElement);
+
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const step = e.key === "ArrowDown" ? 1 : -1;
+      options[(index + step + options.length) % options.length].focus();
+    } else if (e.key === "Escape") {
+      e.stopPropagation();
+      showModeMenu(false);
+      modeButton.focus();
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    if (modeMenu.hidden) return;
+    if (modeMenu.contains(e.target) || modeButton.contains(e.target)) return;
+    showModeMenu(false);
+  });
 
   /* `announce` is set only for a switch the user made in the picker,
      not for restoring the saved mode when the page loads. */
@@ -154,7 +197,7 @@
        is nothing to answer with - a message sent now would either fail
        or be answered by whichever model happened to win the race. */
     switchingMode = true;
-    modeSelect.disabled = true;
+    modeButton.disabled = true;
     sendBtn.disabled = true;
     input.disabled = true;
     /* The placeholder in the box says "Loading model..." on its own,
@@ -185,18 +228,15 @@
 
     } finally {
       switchingMode = false;
-      modeSelect.value = currentMode;
-      fitModeWidth();
+      renderModes();
       /* Not unconditionally re-enabled: a reply could have started in
          the meantime, and the picker has to stay locked for it. */
-      modeSelect.disabled = answering;
+      modeButton.disabled = answering;
       sendBtn.disabled = false;
       input.disabled = false;
       input.placeholder = "Talk to Athena...";
     }
   }
-
-  modeSelect.addEventListener("change", () => applyMode(modeSelect.value, true));
 
   loadModes();
 
@@ -1497,7 +1537,8 @@
     sendBtn.classList.toggle("busy", on);
     sendBtn.title = on ? "Stop" : "Send";
     sendBtn.setAttribute("aria-label", on ? "Stop" : "Send");
-    modeSelect.disabled = on || switchingMode;
+    modeButton.disabled = on || switchingMode;
+    if (on) showModeMenu(false);
   }
 
   async function stop() {

@@ -164,7 +164,7 @@ MODES = {
 
     "max": {
         "label": "Max",
-        "blurb": "Most detailed answers and broader research. Slowest.",
+        "blurb": "Most detailed answers and broader research. Slower.",
         "planner": BALANCED_MODEL,
         "response": BALANCED_MODEL,
         "vision": BALANCED_MODEL,
