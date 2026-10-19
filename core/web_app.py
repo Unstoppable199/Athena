@@ -695,10 +695,10 @@ def _mode_caps(entry: dict, floors: dict) -> dict:
     if entry.get("threads"):
         caps["cpu_threads"] = max(entry["threads"], floors["cpu_threads"])
     if entry.get("vram_gb") and hw.get("vram_gb"):
-        # Up to the slider's half-gigabyte step; the whole card is no cap.
-        vram = math.ceil(entry["vram_gb"] * 2) / 2
-        if vram < hw["vram_gb"]:
-            caps["vram_gb"] = max(vram, floors["vram_gb"])
+        # Up to the slider's half-gigabyte step, and at most the whole
+        # card, which still lets the mode's tuned layers all load.
+        vram = min(math.ceil(entry["vram_gb"] * 2) / 2, hw["vram_gb"])
+        caps["vram_gb"] = max(vram, floors["vram_gb"])
     if entry.get("cores"):
         caps["cpu_cores"] = max(entry["cores"], caps.get("cpu_threads", 0), floors["cpu_cores"])
     if entry.get("ram_gb"):

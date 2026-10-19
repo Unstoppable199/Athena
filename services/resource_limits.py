@@ -104,6 +104,17 @@ COMPUTE_BUFFER_GB = 0.15
 VRAM_MARGIN_GB = 0.4
 
 
+def thread_cap(limits: dict):
+    """The threads cap, or None when it is every thread. A cap of all 16
+    caps nothing, and sending 16 would force the slowest setting on the
+    models: Balanced wrote 17.5 tok/s with 16 threads and 21 with 4 to
+    12, where left alone the engine picks its own count."""
+
+    cap = limits.get("cpu_threads")
+    total = hardware().get("cpu_threads")
+    return None if cap and total and cap >= total else cap
+
+
 def as_profile(layout) -> dict:
     """A model's GPU profile from its tensors (a dict, see
     models/ollama_model._gpu_profile), or a rough one from (layers,
@@ -366,7 +377,7 @@ def llama_server_args(limits: dict, base_args: str = "", hw: dict = None,
 
     # Benchmark settings the user applied, inside their caps.
     tuned = tuned or {}
-    thread_count = [t for t in (tuned.get("threads"), limits.get("cpu_threads")) if t]
+    thread_count = [t for t in (tuned.get("threads"), thread_cap(limits)) if t]
 
     if thread_count:
         threads = str(int(min(thread_count)))

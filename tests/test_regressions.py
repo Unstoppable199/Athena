@@ -6017,11 +6017,22 @@ finally:
 check("Save reloads loaded models whose settings changed, and only those",
       _reloading == ["a"], f"got: {_reloading}")
 
-# The limits are plain sliders: the top of each is "no cap".
+# The limits are plain sliders: the top of each is all of it, saved as no cap.
 _page = (Path(__file__).resolve().parent.parent / "core" / "templates" / "index.html").read_text(encoding="utf-8")
 _js = (Path(__file__).resolve().parent.parent / "core" / "static" / "athena.js").read_text(encoding="utf-8")
-check("the limits have no tick boxes; the slider's top step means no cap",
-      "limit-on" not in _page and "limit-on" not in _js and "isCapped(row) ? value : null" in _js)
+check("the limits have no tick boxes; the slider's top is saved as all of it",
+      "limit-on" not in _page and "limit-on" not in _js
+      and "body[row.dataset.limit] = sliderValue(row);" in _js
+      and "Number(row.dataset.ceiling)" in _js)
+
+_real_hw9 = _rl.hardware
+_rl.hardware = lambda: {"cpu_threads": 16, "ram_gb": 15.3, "vram_gb": 8.0, "gpu": "Test"}
+try:
+    check("a threads cap of every thread forces no thread count on the models",
+          _rl.thread_cap({"cpu_threads": 16}) is None and _rl.thread_cap({"cpu_threads": 6}) == 6
+          and _rl.thread_cap({"cpu_threads": None}) is None)
+finally:
+    _rl.hardware = _real_hw9
 
 # A recommended GPU memory lands on the slider's half-gigabyte step.
 _real_hw7, _real_writer7, _real_floors7 = _rl.hardware, _webapp._ultra_writer, _webapp._mode_floors
@@ -6091,6 +6102,10 @@ try:
           _webapp._mode_caps({"threads": 4, "vram_gb": 7.37, "cores": 4, "ram_gb": 4.0},
                              {"cpu_threads": 4, "vram_gb": 5.0, "cpu_cores": 4, "ram_gb": 4.0})
           == {"cpu_threads": 4, "vram_gb": 7.5, "cpu_cores": 4, "ram_gb": 4.0})
+    check("a mode that needs the whole card sets the GPU slider to the whole card",
+          _webapp._mode_caps({"threads": 4, "vram_gb": 7.51},
+                             {"cpu_threads": 4, "vram_gb": 5.0, "cpu_cores": 4, "ram_gb": 4.0})
+          == {"cpu_threads": 4, "vram_gb": 8.0})
 finally:
     _tuning.set_active_mode(None)
     _tuning.OVERRIDE = None

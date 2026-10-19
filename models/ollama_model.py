@@ -439,7 +439,7 @@ def _limit_options(model_name, use_tuning: bool = True) -> dict:
     # next one.)
     tuned = tuning.for_model(model_name) if use_tuning else {}
 
-    threads = [t for t in (tuned.get("threads"), limits.get("cpu_threads")) if t]
+    threads = [t for t in (tuned.get("threads"), resource_limits.thread_cap(limits)) if t]
     if threads:
         options["num_thread"] = int(min(threads))
 

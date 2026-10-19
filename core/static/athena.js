@@ -706,8 +706,8 @@
      Resource limits.
 
      Each limit is a slider whose range comes from what the server
-     detected on this machine. The top of the slider is "no cap" and is
-     sent as null, which the server reads as "no limit".
+     detected on this machine. The top of the slider is all of it, and
+     is saved as that amount: 8 GB, 16 threads, 15.3 GB.
      --------------------------------------------------------------- */
 
   const limitsPanel = document.getElementById("limits-panel");
@@ -727,6 +727,14 @@
     };
   }
 
+  /* What a slider is set to: at the top, all this machine has (8 GB,
+     not the 8.5 step a half-gigabyte slider might stop at). */
+  function sliderValue(row) {
+    const range = row.querySelector(".limit-range");
+    if (!range.max) return null;
+    return isCapped(row) ? Number(range.value) : Number(row.dataset.ceiling);
+  }
+
   /* Below the top of its slider, a row caps something. */
   function isCapped(row) {
     const range = row.querySelector(".limit-range");
@@ -743,14 +751,17 @@
       return;
     }
 
+    /* At the top the cap is everything this machine has, shown as that
+       amount (8 GB, 16 threads) rather than the rounded slider step. */
     range.disabled = !range.max;
     row.querySelector(".limit-value").textContent = !range.max
       ? "n/a"
-      : (isCapped(row) ? range.value + " " + row.dataset.unit : "no cap");
+      : (isCapped(row) ? range.value : row.dataset.ceiling) + " " + row.dataset.unit;
   }
 
   function renderLimits(data) {
     const hw = data.hardware || {};
+    hwVram = hw.vram_gb || null;
     const limits = data.limits || {};
     const ceilings = limitCeilings(hw);
 
@@ -773,13 +784,14 @@
          times out - so the slider simply stops there. */
       const floor = (data.minimums && data.minimums[name]) || Number(row.dataset.min);
 
-      /* The top step is "no cap". It is rounded up to a whole step, or a
+      /* The top step is all of it. It is rounded up to a whole step, or a
          machine with 15.3 GB of RAM and 0.5 GB steps could never reach
          it: the slider would stop at 15. */
       const step = Number(row.dataset.step);
       range.min = String(floor);
       range.step = row.dataset.step;
       range.max = ceiling ? String(floor + Math.ceil((ceiling - floor) / step - 1e-9) * step) : "";
+      row.dataset.ceiling = ceiling ? String(ceiling) : "";
 
       /* When the mode's models need every bit of it - Ultra's 20B
          gatherer on an 8 GB card - the lowest and highest settings are
@@ -796,7 +808,7 @@
         : "";
 
       const value = limits[name];
-      range.value = value && ceiling && !locked ? Math.max(value, floor) : (range.max || floor);
+      range.value = value && ceiling && !locked && value < ceiling ? Math.max(value, floor) : (range.max || floor);
       syncLimitRow(row);
     }
 
@@ -835,6 +847,26 @@
   const benchWriterRow = document.getElementById("bench-writer-row");
   const recoThreads = document.getElementById("reco-threads");
   const recoGpu = document.getElementById("reco-gpu");
+  const recoCores = document.getElementById("reco-cores");
+  const recoRam = document.getElementById("reco-ram");
+  let hwVram = null;
+
+  /* A mode's settings in words, used for its row and inside the tips so
+     both always say the same thing. GPU memory is shown as the slider
+     will read it after Apply: the next half-gigabyte, at most the card. */
+  function modeSettingTexts(rec) {
+    const gb = (v) => {
+      const step = Math.ceil(v * 2) / 2;
+      return hwVram ? Math.min(step, hwVram) : step;
+    };
+    const layers = rec.gpu_layers !== undefined && rec.gpu_layers !== null;
+    return {
+      threads: rec.threads ? rec.threads + " threads" : null,
+      gpu: layers ? rec.gpu_layers + " GPU layers" + (rec.vram_gb ? " (" + gb(rec.vram_gb) + " GB)" : "") : null,
+      cores: rec.cores ? rec.cores + " cores" : null,
+      ram: rec.ram_gb ? rec.ram_gb + " GB RAM" : null,
+    };
+  }
   let benchPoll = null;
   let benchRunning = false;
 
@@ -892,7 +924,7 @@
     return limitRows.every((row) => {
       const name = row.dataset.limit;
       if (!(name in wanted)) return true;
-      return isCapped(row) && Number(row.querySelector(".limit-range").value) === Number(wanted[name]);
+      return sliderValue(row) === Number(wanted[name]);
     });
   }
 
@@ -933,7 +965,7 @@
         const parts = [];
         let speed = null;
         if (modeRec(mode)) {
-          parts.push(short(modeRec(mode)));
+          parts.push(Object.values(modeSettingTexts(modeRec(mode))).filter(Boolean).join(", "));
           speed = modeRec(mode).write_tps ?? null;
         } else if (mode.writer && models[mode.writer]) {
           parts.push("writer: " + short(settingsOf(mode.writer)));
@@ -954,27 +986,27 @@
       }
     }
 
-    /* Inside the tips: the same findings, by mode. */
-    const prefix = "Best: ";
-    const byThreads = {};
-    const gpuLayers = [];
+    /* Inside the tips: the same words as the rows, grouped by setting.
+       "Fast, Balanced, Max: 4 threads" when modes agree. */
+    const groups = { threads: {}, gpu: {}, cores: {}, ram: {} };
     for (const mode of modes) {
       const rec = modeRec(mode);
       if (!rec) continue;
-      if (rec.threads) (byThreads[rec.threads] = byThreads[rec.threads] || []).push(mode.label);
-      if (rec.gpu_layers !== undefined && rec.gpu_layers !== null) {
-        gpuLayers.push(mode.label + " " + rec.gpu_layers + " layers" + (rec.vram_gb ? " (" + rec.vram_gb + " GB)" : ""));
-      } else if (rec.vram_gb) {
-        gpuLayers.push(mode.label + " " + rec.vram_gb + " GB");
-      } else if (rec.num_gpu !== undefined && rec.num_gpu !== null) {
-        gpuLayers.push(mode.label + " " + rec.num_gpu + " layers");
+      const texts = modeSettingTexts(rec);
+      for (const key of Object.keys(groups)) {
+        if (texts[key]) (groups[key][texts[key]] = groups[key][texts[key]] || []).push(mode.label);
       }
     }
-    const threadGroups = Object.keys(byThreads).sort((a, b) => a - b)
-      .map((n) => n + " (" + byThreads[n].join(", ") + ")");
-
-    recoThreads.textContent = threadGroups.length ? prefix + threadGroups.join("; ") : "";
-    recoGpu.textContent = gpuLayers.length ? prefix + gpuLayers.join("; ") : "";
+    const tipText = (key) => {
+      const entries = Object.entries(groups[key]);
+      return entries.length
+        ? "Best: " + entries.map(([text, labels]) => labels.join(", ") + ": " + text).join("; ")
+        : "";
+    };
+    recoThreads.textContent = tipText("threads");
+    recoGpu.textContent = tipText("gpu");
+    recoCores.textContent = tipText("cores");
+    recoRam.textContent = tipText("ram");
 
     benchApply.hidden = names.length === 0 || benchRunning;
 
@@ -1046,8 +1078,7 @@
     const body = { low_priority: lowPriorityBox.checked };
 
     for (const row of limitRows) {
-      const value = Number(row.querySelector(".limit-range").value);
-      body[row.dataset.limit] = isCapped(row) ? value : null;
+      body[row.dataset.limit] = sliderValue(row);
     }
     return body;
   }
