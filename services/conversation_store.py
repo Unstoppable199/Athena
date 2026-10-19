@@ -228,18 +228,22 @@ class ConversationStore:
 
         return f"{stamp}-{slug}" if slug else stamp
 
-    def save(self, conversation: Conversation):
+    def save(self, conversation: Conversation, touch: bool = True):
         """Write a conversation, replacing any previous version.
 
         Written to a temporary file and moved into place. A crash
         halfway through a direct write leaves a truncated file that
         will not parse, and losing a conversation to a bad shutdown is
         exactly what this module exists to prevent.
+
+        touch=False keeps the last-updated time, for edits that are not
+        new conversation - a rename should not jump it to the top.
         """
 
         self._ensure_dir()
 
-        conversation.updated_at = time.time()
+        if touch or not conversation.updated_at:
+            conversation.updated_at = time.time()
 
         if not conversation.created_at:
             conversation.created_at = conversation.updated_at
@@ -308,6 +312,31 @@ class ConversationStore:
         entries = self._read_index()
         entries.sort(key=lambda entry: entry.get("updated_at", 0.0), reverse=True)
         return entries[:limit]
+
+    def rename(self, conversation_id: str, title: str):
+        """Give a conversation a new title. The title used, or None.
+
+        Whitespace is collapsed and the length capped like an automatic
+        title. An empty title is refused rather than silently becoming
+        "New conversation".
+        """
+
+        title = " ".join((title or "").split())
+
+        if not title:
+            raise ValueError("A title can't be empty.")
+
+        title = title[:TITLE_LIMIT].rstrip()
+
+        conversation = self.load(conversation_id)
+
+        if conversation is None:
+            return None
+
+        conversation.title = title
+        self.save(conversation, touch=False)
+
+        return title
 
     def delete(self, conversation_id: str) -> bool:
         """Remove one conversation. True if there was one to remove."""

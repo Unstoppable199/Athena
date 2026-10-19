@@ -104,6 +104,10 @@ class ModeRequest(BaseModel):
     mode: str
 
 
+class RenameRequest(BaseModel):
+    title: str
+
+
 class LimitsRequest(BaseModel):
     # None (or 0) means "no cap" for every number.
     vram_gb: float | None = None
@@ -252,6 +256,38 @@ def open_conversation(conversation_id: str):
         "title": agent.state.title,
         "messages": agent.state.messages,
     }
+
+
+@app.post("/conversations/{conversation_id}/title")
+def rename_conversation(conversation_id: str, request: RenameRequest):
+    """Rename a saved conversation.
+
+    Gated like delete. A turn in progress writes the open conversation
+    back from its own copy when it finishes, which would put the old
+    title straight back.
+    """
+
+    if not _try_turn_lock():
+        return {"ok": False, "error": "Wait for the current reply to finish."}
+
+    try:
+        title = agent.store.rename(conversation_id, request.title)
+
+        # The open conversation keeps its title in memory and saves it
+        # after every turn, so it has to learn the new one as well.
+        if title and agent.state.conversation_id == conversation_id:
+            agent.state.title = title
+
+    except ValueError as error:
+        return {"ok": False, "error": str(error)}
+
+    finally:
+        _TURN.release()
+
+    if title is None:
+        return {"ok": False, "error": "That conversation is no longer there."}
+
+    return {"ok": True, "title": title}
 
 
 @app.delete("/conversations/{conversation_id}")

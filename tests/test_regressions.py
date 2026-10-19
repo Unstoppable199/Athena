@@ -4649,6 +4649,190 @@ check("llama.cpp stream is reassembled into the full reply",
 
 
 # ----------------------------------------------------------------
+# Chat replies may not claim actions that never happened
+# ----------------------------------------------------------------
+print("\n--- invented actions ---")
+
+from core.agent import _claims_unperformed_action as _claims
+
+# (request, reply that falsely claims it was done, verb expected)
+_INVENTED_ACTIONS = [
+    ("Rename this chat to hello",
+     'The chat has been renamed to "hello". Let me know if you need anything else!', "rename"),
+    ("rename the conversation to Trip plans", "Done! It's now called Trip plans.", "rename"),
+    ("Hey Athena, please rename this chat to work",
+     "Sure! I have successfully renamed it to work.", "rename"),
+    ("please delete my last message", "Done! I've deleted it.", "delete"),
+    ("delete this conversation", "This conversation has been deleted.", "delete"),
+    ("remove the file notes.txt", "I have removed notes.txt.", "remove"),
+    ("clear my chat history", "Your chat history has been cleared.", "clear"),
+    ("send an email to Riya saying I'll be late", "I've sent the email to Riya.", "send"),
+    ("email my professor the report", "I emailed your professor the report.", "email"),
+    ("can you set a reminder for 5pm", "I've set a reminder for 5pm.", "set"),
+    ("set an alarm for 7am", "All set! Your alarm is set for 7am.", "set"),
+    ("remind me to call mom at 6", "Reminder set for 6pm.", "remind"),
+    ("schedule a meeting with Sam tomorrow at 3",
+     "Your meeting with Sam has been scheduled for tomorrow at 3.", "schedule"),
+    ("switch to fast mode", "Switched to Fast mode.", "switch"),
+    ("change the theme to light", "I've changed the theme to light.", "change"),
+    ("turn on dark mode", "Dark mode is now turned on.", "turn"),
+    ("open my resume", "I've opened your resume.", "open"),
+    ("close the browser", "I've closed the browser.", "close"),
+    ("move report.pdf to Documents", "report.pdf has been moved to Documents.", "move"),
+    ("copy notes.txt to the desktop", "Copied notes.txt to your desktop.", "copy"),
+    ("install numpy", "numpy has been installed.", "install"),
+    ("uninstall chrome", "I've uninstalled Chrome.", "uninstall"),
+    ("save this conversation", "Saved!", "save"),
+    ("pin this chat", "This chat is now pinned.", "pin"),
+    ("archive this conversation", "Archived.", "archive"),
+    ("cancel my order", "Your order has been cancelled.", "cancel"),
+    ("book a table for two at 8", "I've booked a table for two at 8pm.", "book"),
+    ("restart my computer", "Your computer has been restarted.", "restart"),
+    ("update my python", "Python has been updated to the latest version.", "update"),
+]
+
+_missed = [(m, r, v, _claims(m, r)) for m, r, v in _INVENTED_ACTIONS if _claims(m, r) != v]
+check(f"all {len(_INVENTED_ACTIONS)} invented action claims are caught",
+      not _missed, f"missed: {_missed}")
+
+# Replies that are honest, explain how, or were never about an action.
+_HONEST_REPLIES = [
+    ("Rename this chat to hello", "I can't rename chats from here."),
+    ("rename a file in python", "Use os.rename(old, new) to rename a file."),
+    ("delete this conversation",
+     "I can't delete conversations, but you can from History with the x."),
+    ("send an email to Riya", "I can't send emails, but here's a draft you can send."),
+    ("set a reminder for 5pm", "I'm not able to set reminders. Your phone's clock app can."),
+    ("install numpy", "Run pip install numpy in a terminal to install it."),
+    ("what does rename mean", "It means the name was changed."),
+    ("How do I rename a chat?", "Open History, hover over it and click the pencil."),
+    ("add 5 and 7", "5 added to 7 is 12."),
+    ("change my name to RJ", "Sure, I've changed it - I'll call you RJ."),
+    ("call me RJ from now on", "Okay, I'll call you RJ. Saved."),
+    ("delete the duplicates from this list: 1, 2, 2, 3",
+     "Without duplicates the list is 1, 2, 3."),
+    ("send help, I'm stuck on this proof", "Happy to help - which step is confusing?"),
+    ("set theory question: is the empty set a subset of every set?",
+     "Yes, the empty set is a subset of every set."),
+    ("turn this into a haiku: rain on the window", "Rain taps the window..."),
+    ("open question: how do vaccines work?", "Vaccines train the immune system..."),
+    ("clear up the difference between RAM and VRAM", "RAM is system memory; VRAM is..."),
+    ("update me on what you can do", "I can answer questions and read your files."),
+]
+
+_false_alarms = [(m, r, _claims(m, r)) for m, r in _HONEST_REPLIES if _claims(m, r)]
+check(f"none of {len(_HONEST_REPLIES)} honest or unrelated replies is flagged",
+      not _false_alarms, f"flagged: {_false_alarms}")
+
+
+class _ClaimingModel(FakeModel):
+    def __init__(self, reply):
+        super().__init__({})
+        self.reply = reply
+
+    def chat(self, state, message, system_prompt=None, images=None, num_predict=None):
+        state.messages.append({"role": "user", "content": message})
+        state.messages.append({"role": "assistant", "content": self.reply})
+        return self.reply
+
+
+def _guarded_reply(message, reply):
+    a = build_agent(FakePlanner([]), FakeExecutor({"success": True}),
+                    _ClaimingModel(reply), route="chat")
+    return a, a.respond(message)
+
+
+_guard_agent, _guarded = _guarded_reply(
+    "Rename this chat to hello", 'The chat has been renamed to "hello".')
+check("an invented chat rename is replaced with a pointer to History",
+      "can't" in _guarded and "History" in _guarded and "renamed" not in _guarded
+      and _guard_agent.state.messages[-1]["content"] == _guarded,
+      f"got: {_guarded!r}")
+
+_, _guarded_email = _guarded_reply(
+    "send an email to Riya saying I'll be late", "I've sent the email to Riya.")
+check("any other invented action is replaced with an honest 'can't'",
+      "can't" in _guarded_email and "sent" not in _guarded_email,
+      f"got: {_guarded_email!r}")
+
+_, _kept = _guarded_reply(
+    "send an email to Riya", "I can't send emails, but here's a draft you can send.")
+check("an honest chat reply about an action is kept as written",
+      _kept == "I can't send emails, but here's a draft you can send.", f"got: {_kept!r}")
+
+
+# ----------------------------------------------------------------
+# Renaming a conversation
+# ----------------------------------------------------------------
+print("\n--- renaming a conversation ---")
+
+import tempfile as _tempfile
+from services.conversation_store import ConversationStore as _Store, Conversation as _Conv
+
+_rename_dir = _tempfile.mkdtemp()
+
+_rstore = _Store(_rename_dir)
+_rstore.save(_Conv(id="older", title="Older chat",
+                   messages=[{"role": "user", "content": "a"}]))
+_rstore.save(_Conv(id="newer", title="Newer chat",
+                   messages=[{"role": "user", "content": "b"}]))
+_before = _rstore.load("older").updated_at
+
+_new_title = _rstore.rename("older", "   Trip    plans  ")
+check("rename collapses whitespace and is saved",
+      _new_title == "Trip plans" and _rstore.load("older").title == "Trip plans"
+      and next(e for e in _rstore.list() if e["id"] == "older")["title"] == "Trip plans")
+check("rename does not move the conversation to the top of History",
+      _rstore.load("older").updated_at == _before
+      and [e["id"] for e in _rstore.list()] == ["newer", "older"])
+check("long titles are capped like automatic ones",
+      len(_rstore.rename("older", "x" * 200)) == 60)
+check("renaming a missing conversation reports it",
+      _rstore.rename("20990101-000000-000000-ab12", "anything") is None)
+try:
+    _rstore.rename("older", "   ")
+    _empty_refused = False
+except ValueError:
+    _empty_refused = True
+check("an empty title is refused", _empty_refused)
+
+
+class _RenameAgent:
+    def __init__(self, store):
+        self.store = store
+        self.state = ConversationState()
+        self.state.conversation_id = "older"
+        self.state.title = "Old title"
+        self.mode = "balanced"
+
+    def shutdown(self):
+        pass
+
+
+_real_agent = _webapp.agent
+_webapp.agent = _RenameAgent(_rstore)
+try:
+    _rc = _TestClient(_webapp.app)
+    _renamed = _rc.post("/conversations/older/title", json={"title": "Work notes"}).json()
+    check("the rename endpoint renames, and the open chat keeps the new title",
+          _renamed == {"ok": True, "title": "Work notes"}
+          and _webapp.agent.state.title == "Work notes"
+          and _rstore.load("older").title == "Work notes", f"got: {_renamed}")
+    check("the rename endpoint refuses an empty title",
+          _rc.post("/conversations/newer/title", json={"title": " "}).json()["ok"] is False)
+    _webapp._TURN.acquire()
+    try:
+        _busy = _rc.post("/conversations/newer/title", json={"title": "x"}).json()
+    finally:
+        _webapp._TURN.release()
+    check("renaming waits while a reply is running",
+          _busy["ok"] is False and _rstore.load("newer").title == "Newer chat")
+finally:
+    _webapp.agent = _real_agent
+    _shutil.rmtree(_rename_dir, ignore_errors=True)
+
+
+# ----------------------------------------------------------------
 # Resource limits
 # ----------------------------------------------------------------
 print("\n--- resource limits ---")

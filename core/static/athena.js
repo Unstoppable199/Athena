@@ -323,6 +323,21 @@
         who.appendChild(when);
         item.appendChild(who);
 
+        const rename = document.createElement("button");
+        rename.className = "rename";
+        rename.title = "Rename this conversation";
+        rename.setAttribute("aria-label", "Rename this conversation");
+        rename.innerHTML =
+          '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4l10-10-4-4L4 16v4z' +
+          'M13.5 6.5l4 4" fill="none" stroke="currentColor" stroke-width="2" ' +
+          'stroke-linecap="round" stroke-linejoin="round"/></svg>';
+        rename.addEventListener("click", (e) => {
+          e.stopPropagation();
+          startRename(convo, title);
+        });
+
+        item.appendChild(rename);
+
         const remove = document.createElement("button");
         remove.className = "remove";
         remove.title = "Delete this conversation";
@@ -345,6 +360,64 @@
       historyList.innerHTML =
         '<div class="history-empty">Couldn\'t load saved conversations.</div>';
     }
+  }
+
+  /* Renaming happens in place: the title becomes a text box. Enter or
+     clicking away saves, Escape puts the old title back. */
+  function startRename(convo, titleEl) {
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "title-input";
+    input.value = convo.title;
+    input.maxLength = 60;
+    input.setAttribute("aria-label", "New conversation title");
+
+    let finished = false;
+
+    async function finish(save) {
+      if (finished) return;
+      finished = true;
+
+      const wanted = input.value.trim();
+      input.replaceWith(titleEl);
+
+      if (!save || !wanted || wanted === convo.title) return;
+
+      try {
+        const res = await fetch(
+          "/conversations/" + encodeURIComponent(convo.id) + "/title",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title: wanted }),
+          },
+        );
+        const data = await res.json();
+
+        if (data.ok) {
+          convo.title = data.title;
+          titleEl.textContent = data.title;
+        } else {
+          alert(data.error || "That conversation couldn't be renamed.");
+        }
+      } catch (err) {
+        alert("Couldn't reach Athena to rename the conversation.");
+      }
+    }
+
+    /* The row opens the conversation when clicked; typing in the box
+       must not. */
+    input.addEventListener("click", (e) => e.stopPropagation());
+    input.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") finish(true);
+      else if (e.key === "Escape") finish(false);
+    });
+    input.addEventListener("blur", () => finish(true));
+
+    titleEl.replaceWith(input);
+    input.focus();
+    input.select();
   }
 
   /* Wipes the window back to an empty conversation. Used both when

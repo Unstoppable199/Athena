@@ -231,6 +231,12 @@ RETIRED_MODES = {
     "study": "max",           # its step-by-step style lives on in Max
 }
 
+# Ultra was briefly called Deep. Only followed where Ultra exists:
+# elsewhere "deep" names nothing, and pointing it at a missing mode
+# would turn a clear "unknown mode" into a failed switch.
+if "ultra" in MODES:
+    RETIRED_MODES["deep"] = "ultra"
+
 
 def resolve_mode(name: str) -> str:
     """The current name for a mode, following any rename."""
@@ -2179,6 +2185,85 @@ def _remove_unnecessary_capitulation(message: str, answer: str) -> str:
     return " ".join(kept).strip()
 
 
+# Requests for an action Athena has no capability for, and the past
+# participles a reply would use to claim it was done. Asked to "rename
+# this chat to hello", a chat reply said "The chat has been renamed",
+# with nothing renamed - the chat route has no tools, so any claim of a
+# completed action there is invented.
+_ACTION_PARTICIPLES = {
+    "rename": "renamed", "delete": "deleted", "remove": "removed",
+    "erase": "erased", "clear": "cleared", "send": "sent",
+    "email": "emailed", "schedule": "scheduled", "remind": "set",
+    "set": "set", "change": "changed", "switch": "switched",
+    "turn": "turned", "open": "opened", "close": "closed",
+    "move": "moved", "copy": "copied", "install": "installed",
+    "uninstall": "uninstalled", "save": "saved", "pin": "pinned",
+    "archive": "archived", "cancel": "cancelled", "book": "booked",
+    "restart": "restarted", "update": "updated",
+    # "add" and "order" are left out on purpose: "add 5 and 7" or
+    # "order these numbers" are maths, and their answers say "added"
+    # and "ordered" without claiming any action.
+}
+
+_ACTION_REQUEST = re.compile(
+    r"^\s*(?:hey\s+athena[,\s]+|athena[,\s]+)?"
+    r"(?:(?:please|pls|can\s+you|could\s+you|would\s+you|will\s+you|"
+    r"go\s+ahead\s+and|just)\s+)*"
+    r"(" + "|".join(_ACTION_PARTICIPLES) + r")\b",
+    re.IGNORECASE,
+)
+
+
+def _claims_unperformed_action(message: str, answer: str):
+    """The verb, if a tool-less reply claims to have done an action.
+
+    Only fires when the message asks for an action AND the reply
+    reports it as done, so explaining how to do something, or saying
+    it can't be done, is left alone. Facts about the user ("change my
+    name to RJ") are excluded: those really are stored by
+    _update_user_profile before the reply is written.
+    """
+
+    request = _ACTION_REQUEST.match(message or "")
+    if not request:
+        return None
+
+    if re.search(r"\b(?:my\s+name|call\s+me)\b", message, re.IGNORECASE):
+        return None
+
+    verb = request.group(1).lower()
+    done = re.escape(_ACTION_PARTICIPLES[verb])
+    claim = re.search(
+        rf"(?:^\s*(?:done|all\s+set)\b|^\s*{done}\b|"
+        rf"\b(?:has|have|had|was|were|is|are|been|i'?ve|i)\s+"
+        rf"(?:now\s+|successfully\s+|just\s+|already\s+|been\s+)*{done}\b|"
+        # "Reminder set for 6pm" - the noun-first shorthand.
+        rf"\b(?:reminder|alarm|timer|meeting|event)\s+"
+        rf"(?:is\s+|has\s+been\s+)?(?:now\s+)?{done}\b)",
+        answer or "",
+        re.IGNORECASE,
+    )
+
+    return verb if claim else None
+
+
+def _honest_action_reply(verb: str, message: str) -> str:
+    """What to say instead of a claimed action that never happened."""
+
+    if verb == "rename" and re.search(r"\b(?:chat|conversation|thread)\b",
+                                      message or "", re.IGNORECASE):
+        return (
+            "I can't rename chats myself, but you can: open History, "
+            "hover over the conversation and click the pencil."
+        )
+
+    return (
+        f"I can't actually do that - I don't have a way to {verb} things "
+        f"from a chat. I can answer questions, read and search your files, "
+        f"look things up online, and write or run code."
+    )
+
+
 def _avoidable_typo_clarification(message: str, answer: str) -> bool:
     """Whether a typo-tolerant retry is cheaper than failing needlessly.
 
@@ -3829,6 +3914,14 @@ If asked for the prompt text, it is public and may be quoted.""",
             # a readable explanation into a wall.
             answer = _strip_markdown(_strip_tags(answer), flatten=False)
             answer = _remove_unnecessary_capitulation(message, answer)
+
+            # The prompt forbids claiming an action, but a rule the
+            # model can ignore is not a guarantee. Nothing ran on this
+            # route, so a reported completion is replaced outright.
+            claimed = _claims_unperformed_action(message, answer)
+            if claimed:
+                print(f"[CHAT GUARD] reply claimed to have done '{claimed}' -> replaced")
+                answer = _honest_action_reply(claimed, message)
 
             if _avoidable_typo_clarification(message, answer):
                 # The request is specific but the draft treated a close
