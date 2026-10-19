@@ -581,17 +581,39 @@ def stop_benchmark():
 def apply_benchmark(request: ApplyRequest):
     """Use (or stop using) the benchmark's recommended settings."""
 
+    floors = _mode_floors()
+
     if request.apply:
         results = benchmark.load_results().get("models") or {}
-        tuning.save({
+        recommended = {
             name: data["recommended"]
             for name, data in results.items()
             if isinstance(data, dict) and data.get("recommended")
-        })
-    else:
-        tuning.clear()
+        }
+        before = tuning.previous_limits() if tuning.load() else None
+        before = before or resource_limits.load()
+        tuning.save(recommended, previous_limits=before)
 
-    return _benchmark_report()
+        # The threads slider shows what is now used: the most any model
+        # was tuned to, so every model still gets its own value.
+        threads = [r["threads"] for r in recommended.values() if r.get("threads")]
+        if threads:
+            try:
+                resource_limits.save(
+                    {**before, "cpu_threads": max(max(threads), floors["cpu_threads"])},
+                    floors=floors)
+            except ValueError as error:
+                print(f"[BENCHMARK] could not set the threads cap: {error}")
+    else:
+        before = tuning.previous_limits()
+        tuning.clear()
+        if before is not None:
+            try:
+                resource_limits.save(before, floors=floors)
+            except ValueError as error:
+                print(f"[BENCHMARK] could not restore the limits: {error}")
+
+    return {**_benchmark_report(), "limits_report": _limits_report()}
 
 
 @app.get("/limits")

@@ -987,8 +987,10 @@
     }
   });
 
-  benchApply.addEventListener("click", () => {
-    postBenchmark("/benchmark/apply", { apply: benchApply.textContent === "Apply" });
+  benchApply.addEventListener("click", async () => {
+    await postBenchmark("/benchmark/apply", { apply: benchApply.textContent === "Apply" });
+    // Apply sets the threads slider to the tuned value; Undo restores it.
+    loadLimits();
   });
 
   async function saveLimits() {

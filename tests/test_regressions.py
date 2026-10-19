@@ -5578,7 +5578,8 @@ check("the writer is benchmarked the way it is served, flash attention both ways
 # Applied tuning, always inside the caps.
 _tune_dir = Path(_btf.mkdtemp())
 _real_tfile, _real_rfile = _tuning.TUNING_FILE, _bench.RESULTS_FILE
-_real_hw3, _real_current3 = _rl.hardware, _rl._current
+_real_hw3, _real_current3, _real_lfile3 = _rl.hardware, _rl._current, _rl.LIMITS_FILE
+_rl.LIMITS_FILE = _tune_dir / "resource_limits.json"
 _tuning.TUNING_FILE = _tune_dir / "tuning.json"
 _bench.RESULTS_FILE = _tune_dir / "benchmark.json"
 _tuning._cache = None
@@ -5671,11 +5672,18 @@ try:
             "qwen3:8b": {"kind": "ollama", "configs": [], "recommended": {"threads": 8}},
             "W": {"kind": "llama.cpp", "configs": [], "recommended": {"threads": 16, "ubatch": 2048}},
         }}))
+        _rl.save({**_rl.DEFAULTS, "cpu_threads": 12})
         _applied = _bc.post("/benchmark/apply", json={"apply": True}).json()
         check("Apply uses every model's recommendation",
               _applied["applied"] == {"qwen3:8b": {"threads": 8}, "W": {"threads": 16, "ubatch": 2048}})
+        check("Apply sets the threads slider to the most any model was tuned to",
+              _rl.load()["cpu_threads"] == 16
+              and _applied["limits_report"]["limits"]["cpu_threads"] == 16)
+        _bc.post("/benchmark/apply", json={"apply": True})
         _undone = _bc.post("/benchmark/apply", json={"apply": False}).json()
         check("Undo goes back to the defaults", _undone["applied"] == {} and _tuning.load() == {})
+        check("Undo puts the threads slider back, even after applying twice",
+              _rl.load()["cpu_threads"] == 12)
         check("results stay available after Undo", "qwen3:8b" in _undone["results"]["models"])
     finally:
         _bench.RUNNER = _real_runner
@@ -5683,7 +5691,7 @@ try:
 finally:
     _tuning.TUNING_FILE, _bench.RESULTS_FILE = _real_tfile, _real_rfile
     _tuning._cache = None
-    _rl.hardware, _rl._current = _real_hw3, _real_current3
+    _rl.hardware, _rl._current, _rl.LIMITS_FILE = _real_hw3, _real_current3, _real_lfile3
     _shutil.rmtree(_tune_dir, ignore_errors=True)
 
 

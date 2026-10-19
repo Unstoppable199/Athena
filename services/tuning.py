@@ -17,22 +17,31 @@ from config import WORKSPACE_DIR
 TUNING_FILE = WORKSPACE_DIR / "tuning.json"
 
 _cache = None
+_previous = None
 
 
 def load() -> dict:
     """{model name: {"threads": n, "ubatch": n}} for applied models."""
 
-    global _cache
+    global _cache, _previous
 
     if _cache is None:
         try:
             data = json.loads(TUNING_FILE.read_text(encoding="utf-8"))
-            _cache = data.get("models") if isinstance(data, dict) else {}
-            _cache = _cache if isinstance(_cache, dict) else {}
+            data = data if isinstance(data, dict) else {}
         except (OSError, ValueError):
-            _cache = {}
+            data = {}
+        _cache = data.get("models") if isinstance(data.get("models"), dict) else {}
+        _previous = data.get("previous_limits") if isinstance(data.get("previous_limits"), dict) else None
 
     return dict(_cache)
+
+
+def previous_limits():
+    """The resource limits from before Apply changed them, or None."""
+
+    load()
+    return dict(_previous) if _previous is not None else None
 
 
 def for_model(name: str) -> dict:
@@ -42,12 +51,19 @@ def for_model(name: str) -> dict:
     return dict(value) if isinstance(value, dict) else {}
 
 
-def save(models: dict):
-    global _cache
+def save(models: dict, previous_limits: dict = None):
+    """Store applied settings, and the limits to restore on Undo."""
+
+    global _cache, _previous
+
+    data = {"models": models}
+    if previous_limits is not None:
+        data["previous_limits"] = previous_limits
 
     TUNING_FILE.parent.mkdir(parents=True, exist_ok=True)
-    TUNING_FILE.write_text(json.dumps({"models": models}, indent=2), encoding="utf-8")
+    TUNING_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
     _cache = dict(models)
+    _previous = dict(previous_limits) if previous_limits is not None else None
 
 
 def clear():
