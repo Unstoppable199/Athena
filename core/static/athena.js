@@ -744,14 +744,19 @@
       const box = row.querySelector(".limit-on");
       const ceiling = ceilings[name];
 
-      range.min = row.dataset.min;
+      /* The server's floor is the lowest setting that still works for
+         the mode in use - below it a model can't load or every reply
+         times out - so the slider simply stops there. */
+      const floor = (data.minimums && data.minimums[name]) || Number(row.dataset.min);
+
+      range.min = String(floor);
       range.step = row.dataset.step;
       range.max = ceiling ? String(ceiling) : "";
       box.disabled = !ceiling;
 
       const value = limits[name];
       box.checked = Boolean(value) && Boolean(ceiling);
-      range.value = value || ceiling || row.dataset.min;
+      range.value = Math.max(value || ceiling || floor, floor);
       syncLimitRow(row);
     }
 

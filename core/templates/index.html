@@ -1829,7 +1829,9 @@
       <p class="limit-tip" id="tip-vram" hidden>
         The most graphics memory Athena's models may use. A lower cap moves
         more of the model to the CPU, which is slower. On a Mac this is the
-        share of unified memory the GPU may take.
+        share of unified memory the GPU may take. The lowest setting is
+        what the current mode needs for its models to fit in memory, so it
+        changes with the mode.
       </p>
 
       <div class="limit-row" data-limit="cpu_threads" data-unit="threads" data-min="1" data-step="1">

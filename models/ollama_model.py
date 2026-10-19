@@ -2,7 +2,9 @@
 Ollama model wrapper.
 """
 
-from ollama import Client
+from ollama import Client, ResponseError
+import httpx
+import math
 import json
 import time
 from models.base import BaseModel
@@ -16,6 +18,57 @@ from services import resource_limits
 # machine, while still bounding rare Ollama stalls (one audit call took
 # more than thirteen minutes to emit 68 tokens).
 _CLIENT = Client(timeout=float(OLLAMA_TIMEOUT_SECONDS))
+
+# Used instead while the user's caps push work onto the CPU. A capped
+# reply is slow by request, not stalled, and three minutes cut one off
+# mid-answer.
+_CAPPED_TIMEOUT_SECONDS = max(OLLAMA_TIMEOUT_SECONDS * 5, 900)
+_CAPPED_CLIENT = Client(timeout=float(_CAPPED_TIMEOUT_SECONDS))
+
+
+class ModelResourceError(Exception):
+    """A model call failed for lack of memory or time, not a bug.
+
+    The message is written for the user and contains nothing private,
+    so the interface shows it instead of the generic failure.
+    """
+
+
+_OUT_OF_MEMORY = re.compile(
+    r"bad_alloc|unable to allocate|out of memory|insufficient memory|"
+    r"requires more system memory|cudaMalloc failed",
+    re.IGNORECASE,
+)
+
+
+def _call_ollama(model_name, options, **request):
+    """One chat request, with resource failures turned into plain words."""
+
+    capped = "num_gpu" in options or "num_thread" in options
+    client = _CAPPED_CLIENT if capped else _CLIENT
+    seconds = _CAPPED_TIMEOUT_SECONDS if capped else OLLAMA_TIMEOUT_SECONDS
+
+    try:
+        return client.chat(model=model_name, options=options, **request)
+
+    except ResponseError as error:
+        if _OUT_OF_MEMORY.search(str(error)):
+            raise ModelResourceError(
+                f"There isn't enough free memory to load {model_name} with the "
+                f"current limits. Raise GPU memory in Limits, or close other "
+                f"programs, and try again."
+            ) from error
+        raise
+
+    except httpx.TimeoutException as error:
+        hint = (
+            " With the current limits much of it runs on the CPU; raising GPU "
+            "memory or CPU threads in Limits will speed it up."
+            if capped else ""
+        )
+        raise ModelResourceError(
+            f"{model_name} didn't answer within {seconds // 60} minutes.{hint}"
+        ) from error
 
 
 # Above this many prompt tokens per second, the prompt was not really
@@ -176,7 +229,7 @@ _LAYOUT = {}
 # Context, KV cache and compute buffers that sit on the GPU on top of
 # the weights. Measured loosely on this card at NUM_CTX; a cap that only
 # just fits the layers would spill the context instead.
-_GPU_OVERHEAD_GB = 1.5
+_GPU_OVERHEAD_GB = resource_limits.GPU_OVERHEAD_GB
 
 
 def _model_layout(model_name):
@@ -208,6 +261,13 @@ def _model_layout(model_name):
     return layout
 
 
+def model_size_gb(model_name):
+    """An installed model's weights in GB, or None if unknown."""
+
+    layout = _model_layout(model_name)
+    return layout[1] if layout else None
+
+
 def _limit_options(model_name) -> dict:
     """Ollama options that honour the user's resource caps.
 
@@ -234,7 +294,19 @@ def _limit_options(model_name) -> dict:
             # The output layer counts as one more on top of the blocks.
             per_layer = size_gb / (layers + 1)
             room = max(limits["vram_gb"] - _GPU_OVERHEAD_GB, 0)
-            options["num_gpu"] = max(0, min(layers + 1, int(room / per_layer)))
+            on_gpu = int(room / per_layer)
+
+            # Whatever the cap says, keep enough layers on the GPU that
+            # the rest fits in RAM. A cap saved in a light mode can be
+            # far too low for a heavier one, and a model that cannot
+            # load is worse than a cap that is quietly exceeded.
+            spill = size_gb - resource_limits.model_ram_budget_gb(
+                resource_limits.hardware()
+            )
+            if spill > 0:
+                on_gpu = max(on_gpu, math.ceil(spill / per_layer))
+
+            options["num_gpu"] = max(0, min(layers + 1, on_gpu))
 
     return options
 
@@ -278,10 +350,10 @@ class OllamaModel(BaseModel):
         if num_predict is not None:
             options["num_predict"] = num_predict
 
-        response = _CLIENT.chat(
-            model=self.model_name,
+        response = _call_ollama(
+            self.model_name,
+            options,
             messages=messages,
-            options=options,
             keep_alive=self.keep_alive,
             think=False
         )
@@ -324,13 +396,13 @@ class OllamaModel(BaseModel):
 
         _call_start = time.perf_counter()
 
-        response = _CLIENT.chat(
-            model=self.model_name,
+        response = _call_ollama(
+            self.model_name,
+            options,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": message}
             ],
-            options=options,
             keep_alive=self.keep_alive,
             **kwargs
         )
@@ -364,11 +436,11 @@ class OllamaModel(BaseModel):
 
         _call_start = time.perf_counter()
 
-        response = _CLIENT.chat(
-            model=self.model_name,
+        response = _call_ollama(
+            self.model_name,
+            {"num_ctx": NUM_CTX, **_limit_options(self.model_name)},
             messages=messages,
             tools=tools,
-            options={"num_ctx": NUM_CTX, **_limit_options(self.model_name)},
             keep_alive=self.keep_alive,
         )
 

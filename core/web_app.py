@@ -25,7 +25,7 @@ from core.agent import (
     Agent, PROGRESS, RESPONSE_MODEL, MODES, RETIRED_MODES, Stopped,
     resolve_mode,
 )
-from models.ollama_model import USAGE
+from models.ollama_model import USAGE, ModelResourceError, model_size_gb
 from services import resource_limits
 
 # Normally main.py has already done this, but this module is also a
@@ -347,6 +347,15 @@ def modes():
     }
 
 
+def _mode_floors() -> dict:
+    """Minimum caps for the current mode's Ollama models on this machine."""
+
+    names = agent.models_in_use() if hasattr(agent, "models_in_use") else set()
+    sizes = [model_size_gb(name) for name in names]
+
+    return resource_limits.minimums(resource_limits.hardware(), sizes)
+
+
 def _limits_report() -> dict:
     composer = getattr(agent, "composer_model", None)
 
@@ -354,6 +363,10 @@ def _limits_report() -> dict:
         "ok": True,
         "limits": resource_limits.load(),
         "hardware": resource_limits.hardware(),
+        # The lowest each slider may go for the mode in use. The GPU
+        # floor rises with the mode's largest model.
+        "minimums": _mode_floors(),
+        "mode": getattr(agent, "mode", None),
         # Anything the last writer start could not apply - a flag this
         # llama.cpp build lacks, or a RAM cap Windows refused.
         "notes": list(getattr(composer, "limit_notes", []) or []),
@@ -378,7 +391,7 @@ def set_limits(request: LimitsRequest):
     """
 
     try:
-        limits = resource_limits.save(request.model_dump())
+        limits = resource_limits.save(request.model_dump(), floors=_mode_floors())
     except ValueError as error:
         return {"ok": False, "error": str(error)}
 
@@ -438,6 +451,10 @@ def set_mode(request: ModeRequest):
 
         try:
             agent.set_mode(wanted)
+
+        except ModelResourceError as error:
+            print(f"[ERROR] mode switch failed: {error}")
+            return {"ok": False, "error": str(error), "mode": agent.mode}
 
         except Exception:
             print("[ERROR] mode switch failed:")
@@ -576,16 +593,19 @@ def _answer(
             cached_tokens=USAGE.cached_tokens,
         )
 
-    except Exception:
+    except Exception as error:
 
         # The traceback stays local - it can contain absolute paths and
         # extracted document text, neither of which belongs in an HTTP
         # response. The user gets a stable message instead of a 500
-        # that the UI would fail to parse as JSON.
+        # that the UI would fail to parse as JSON - or, when a model ran
+        # out of memory or time, a message saying so and what to change,
+        # which is written to be shown and carries nothing private.
         print("[ERROR] /chat failed:\n" + traceback.format_exc())
 
         return ChatResponse(
             response=(
+                str(error) if isinstance(error, ModelResourceError) else
                 "Something went wrong while handling that. "
                 "The details were logged locally - please try again."
             ),

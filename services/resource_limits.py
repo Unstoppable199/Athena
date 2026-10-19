@@ -63,9 +63,61 @@ DEFAULTS = {
     "low_priority": False,
 }
 
-# Below this the writer's own buffers no longer fit and it thrashes.
-MIN_RAM_GB = 2.0
+# Floors below which Athena stops working rather than just slowing.
+#
+# Found the hard way: with every cap at its lowest, a 1 GB GPU cap put
+# whole models in RAM. gemma3:12b failed to load ("unable to allocate
+# CPU_REPACK buffer"), qwen3:8b failed beside it ("std::bad_alloc"), and
+# with one CPU thread the replies that did load took over three minutes
+# and timed out.
 MIN_VRAM_GB = 1.0
+# Fewer threads than this turns any CPU-side model work into minutes.
+MIN_CPU_THREADS = 4
+# The Ultra writer's own buffers, before any model weights are cached.
+MIN_RAM_GB = 4.0
+
+# Context, KV cache and compute buffers that sit on the GPU on top of a
+# model's weights.
+GPU_OVERHEAD_GB = 1.5
+
+# The share of system RAM a model's CPU-side weights may take. llama.cpp
+# repacks CPU weights into a second, faster layout while loading, and
+# Windows plus whatever else is open needs the rest.
+RAM_SHARE_FOR_MODELS = 0.3
+
+
+def model_ram_budget_gb(hw: dict) -> float:
+    """How much of a model may live in RAM without running out."""
+
+    return (hw.get("ram_gb") or 8.0) * RAM_SHARE_FOR_MODELS
+
+
+def minimums(hw: dict = None, model_sizes_gb=()) -> dict:
+    """The lowest caps that still work, for this machine and these models.
+
+    The GPU floor is whatever keeps the largest model's CPU-side part
+    inside the RAM budget, rounded up to the slider's half-gigabyte
+    step - so it depends on the mode: 2 GB for Fast on a 16 GB laptop,
+    5 GB for Balanced, the whole card for Ultra's 20B gatherer.
+    """
+
+    hw = hw or hardware()
+    threads = hw.get("cpu_threads") or 1
+    vram_total = hw.get("vram_gb")
+
+    vram = MIN_VRAM_GB
+    sizes = [s for s in model_sizes_gb if s]
+
+    if vram_total and sizes:
+        need = max(sizes) + GPU_OVERHEAD_GB - model_ram_budget_gb(hw)
+        vram = max(MIN_VRAM_GB, -(-need * 2 // 1) / 2)   # round up to 0.5
+
+    return {
+        "vram_gb": min(vram, vram_total) if vram_total else vram,
+        "cpu_threads": min(MIN_CPU_THREADS, threads),
+        "cpu_cores": min(MIN_CPU_THREADS, threads),
+        "ram_gb": min(MIN_RAM_GB, hw.get("ram_gb") or MIN_RAM_GB),
+    }
 
 _current = None
 
@@ -74,13 +126,18 @@ _current = None
 # Loading, validating, saving
 # ----------------------------------------------------------------
 
-def validate(raw: dict, hw: dict = None) -> dict:
+def validate(raw: dict, hw: dict = None, floors: dict = None,
+             clamp: bool = False) -> dict:
     """A complete, in-range set of limits; raises ValueError otherwise.
 
-    None means "no cap" for every numeric limit.
+    None means "no cap" for every numeric limit. `floors` are the
+    minimums to enforce (see minimums()). With clamp=True a value below
+    its floor is raised to it instead of refused - for limits saved
+    before a floor existed, which should keep working, not vanish.
     """
 
     hw = hw or hardware()
+    floors = floors or minimums(hw)
     limits = dict(DEFAULTS)
 
     unknown = set(raw) - set(DEFAULTS)
@@ -101,6 +158,9 @@ def validate(raw: dict, hw: dict = None) -> dict:
         if whole:
             value = int(round(value))
 
+        if value < lowest and clamp:
+            value = lowest
+
         if value < lowest or (highest is not None and value > highest):
             top = f" and {highest:g}" if highest is not None else ""
             raise ValueError(f"{name} must be between {lowest:g}{top}")
@@ -109,10 +169,10 @@ def validate(raw: dict, hw: dict = None) -> dict:
 
     cores = hw.get("cpu_threads") or 1
 
-    limits["vram_gb"] = number("vram_gb", MIN_VRAM_GB, hw.get("vram_gb"))
-    limits["cpu_threads"] = number("cpu_threads", 1, cores, whole=True)
-    limits["cpu_cores"] = number("cpu_cores", 1, cores, whole=True)
-    limits["ram_gb"] = number("ram_gb", MIN_RAM_GB, hw.get("ram_gb"))
+    limits["vram_gb"] = number("vram_gb", floors["vram_gb"], hw.get("vram_gb"))
+    limits["cpu_threads"] = number("cpu_threads", floors["cpu_threads"], cores, whole=True)
+    limits["cpu_cores"] = number("cpu_cores", floors["cpu_cores"], cores, whole=True)
+    limits["ram_gb"] = number("ram_gb", floors["ram_gb"], hw.get("ram_gb"))
 
     limits["low_priority"] = bool(raw.get("low_priority", limits["low_priority"]))
 
@@ -141,7 +201,7 @@ def load() -> dict:
         pass
 
     try:
-        _current = validate(raw)
+        _current = validate(raw, clamp=True)
     except ValueError as error:
         print(f"[LIMITS] ignoring invalid saved limits: {error}")
         _current = dict(DEFAULTS)
@@ -149,10 +209,10 @@ def load() -> dict:
     return dict(_current)
 
 
-def save(raw: dict) -> dict:
+def save(raw: dict, floors: dict = None) -> dict:
     global _current
 
-    limits = validate(raw)
+    limits = validate(raw, floors=floors)
 
     LIMITS_FILE.parent.mkdir(parents=True, exist_ok=True)
     LIMITS_FILE.write_text(json.dumps(limits, indent=2), encoding="utf-8")

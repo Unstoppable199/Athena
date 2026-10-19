@@ -3053,6 +3053,20 @@ class Agent:
 
         self._build_for_mode(mode)
 
+        # The outgoing models leave BEFORE the new one loads. Unloading
+        # them only after a successful warm-up meant both sat in memory
+        # at once for the switch: harmless while each fits the GPU, but
+        # under a tight GPU cap whole models live in RAM, and loading
+        # qwen3:8b next to a resident gemma3:12b ran out of memory
+        # ("std::bad_alloc"). If the new mode fails to load, the old one
+        # is restored and its models simply reload on first use.
+        for name in previous - self.models_in_use():
+            try:
+                print(f"[MODE] unloading {name}")
+                subprocess.run(["ollama", "stop", name], check=False)
+            except Exception as error:
+                print(f"[MODE] could not unload {name}: {error}")
+
         try:
             self._warm_up()
         except Exception:
@@ -3068,13 +3082,6 @@ class Agent:
             raise
 
         self.mode = mode
-
-        for name in previous - self.models_in_use():
-            try:
-                print(f"[MODE] unloading {name}")
-                subprocess.run(["ollama", "stop", name], check=False)
-            except Exception as error:
-                print(f"[MODE] could not unload {name}: {error}")
 
         print(f"[MODE] now {mode} ({', '.join(sorted(self.models_in_use()))})")
 

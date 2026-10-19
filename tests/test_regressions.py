@@ -4916,12 +4916,21 @@ try:
     check("saved limits survive a reload",
           _rl.load()["vram_gb"] == 6 and _rl.load()["cpu_threads"] == 4)
 
-    # 24 blocks + output layer over 12.5 GB = 0.5 GB/layer; 6 GB cap
-    # minus 1.5 GB of context overhead leaves room for 9 layers.
-    _om._LAYOUT["probe-model"] = (24, 12.5)
+    # 24 blocks + output layer over 6 GB = 0.24 GB/layer; a 6 GB cap
+    # minus 1.5 GB of context overhead leaves room for 18 layers, and
+    # the 1.2 GB left over fits in RAM (budget 4.8 GB on 16 GB).
+    _om._LAYOUT["probe-model"] = (24, 6.0)
     check("a VRAM cap becomes Ollama's layer count, threads its num_thread",
-          _om._limit_options("probe-model") == {"num_thread": 4, "num_gpu": 9},
+          _om._limit_options("probe-model") == {"num_thread": 4, "num_gpu": 18},
           f"got: {_om._limit_options('probe-model')}")
+
+    # The same cap on a 12.5 GB model would leave 8 GB in RAM; 16 of
+    # its 0.5 GB layers stay on the GPU instead so 4.5 GB fits.
+    _om._LAYOUT["probe-big"] = (24, 12.5)
+    check("a cap too low for a big model is raised just enough to fit RAM",
+          _om._limit_options("probe-big")["num_gpu"] == 16,
+          f"got: {_om._limit_options('probe-big')}")
+    _om._LAYOUT.pop("probe-big", None)
 
     _limits_client = _TestClient(_webapp.app)
     _bad = _limits_client.post("/limits", json={"vram_gb": 64}).json()
@@ -5046,6 +5055,146 @@ check("where free GPU memory can't be read, the cap is measured against the tota
 check("with no GPU at all, the GPU cap is skipped with a note",
       "--fit" not in _none_args and any("no GPU" in n for n in _none_notes),
       f"got: {_none_args} {_none_notes}")
+
+# ----------------------------------------------------------------
+# Minimum caps: the lowest settings that still work
+# ----------------------------------------------------------------
+print("\n--- minimum caps ---")
+
+_LAPTOP = {"cpu_threads": 16, "ram_gb": 15.3, "vram_gb": 8.0, "gpu": "RTX 4060"}
+
+check("with every cap at its lowest Athena ran out of memory; the floors now follow the mode",
+      _rl.minimums(_LAPTOP, [4.9, 3.1])["vram_gb"] == 2.0      # Fast: qwen3:8b
+      and _rl.minimums(_LAPTOP, [7.6])["vram_gb"] == 5.0      # Balanced: gemma3:12b
+      and _rl.minimums(_LAPTOP, [12.8])["vram_gb"] == 8.0     # Ultra: gpt-oss:20b
+      and _rl.minimums(_LAPTOP)["vram_gb"] == 1.0,
+      f"got: {[_rl.minimums(_LAPTOP, s)['vram_gb'] for s in ([4.9], [7.6], [12.8], [])]}")
+check("CPU and RAM floors: at least 4 threads and cores, 4 GB for the Ultra writer",
+      _rl.minimums(_LAPTOP) == {"vram_gb": 1.0, "cpu_threads": 4, "cpu_cores": 4, "ram_gb": 4.0}
+      and _rl.minimums({"cpu_threads": 2, "ram_gb": 3.0})["cpu_threads"] == 2
+      and _rl.minimums({"cpu_threads": 2, "ram_gb": 3.0})["ram_gb"] == 3.0)
+
+
+def _refused(raw, floors):
+    try:
+        _rl.validate(raw, _LAPTOP, floors=floors)
+    except ValueError:
+        return True
+    return False
+
+
+_balanced_floors = _rl.minimums(_LAPTOP, [7.6])
+check("caps below the mode's floors are refused when saved",
+      _refused({"cpu_threads": 1}, _balanced_floors)
+      and _refused({"vram_gb": 1}, _balanced_floors)
+      and _refused({"ram_gb": 2}, _balanced_floors)
+      and not _refused({"vram_gb": 5, "cpu_threads": 4}, _balanced_floors))
+check("limits saved before the floors existed are raised to them, not thrown away",
+      _rl.validate({"cpu_threads": 1, "cpu_cores": 1, "ram_gb": 2, "vram_gb": 1},
+                   _LAPTOP, clamp=True)
+      == {"vram_gb": 1.0, "cpu_threads": 4, "cpu_cores": 4, "ram_gb": 4.0,
+          "low_priority": False})
+
+# A cap saved in a light mode can be too low for a heavier one, so each
+# model also keeps enough layers on the GPU for the rest to fit in RAM.
+_real_hw2, _real_current2 = _rl.hardware, _rl._current
+_rl.hardware = lambda: _LAPTOP
+_rl._current = {**_rl.DEFAULTS, "vram_gb": 1.0}
+_om._LAYOUT["probe-gemma"] = (48, 7.6)
+try:
+    _safe = _om._limit_options("probe-gemma")
+finally:
+    _om._LAYOUT.pop("probe-gemma", None)
+    _rl.hardware, _rl._current = _real_hw2, _real_current2
+# 7.6 GB over 49 layers; RAM may hold 4.59 GB, so 3.01 GB = 20 layers stay on the GPU.
+check("a model always keeps enough layers on the GPU to fit the rest in RAM",
+      _safe.get("num_gpu") == 20, f"got: {_safe}")
+
+
+class _FailingClient:
+    def __init__(self, error):
+        self.error = error
+        self.used = 0
+
+    def chat(self, **request):
+        self.used += 1
+        raise self.error
+
+
+import httpx as _httpx
+from ollama import ResponseError as _ResponseError
+from models.ollama_model import ModelResourceError as _MRE
+
+_real_clients = (_om._CLIENT, _om._CAPPED_CLIENT)
+_plain, _capped = _FailingClient(None), _FailingClient(None)
+_om._CLIENT, _om._CAPPED_CLIENT = _plain, _capped
+try:
+    _capped.error = _ResponseError(
+        "llama-server process no longer running: exit status 1 error loading model: std::bad_alloc")
+    try:
+        _om._call_ollama("qwen3:8b", {"num_ctx": 1, "num_gpu": 0}, messages=[])
+        _oom = None
+    except _MRE as error:
+        _oom = str(error)
+
+    _plain.error = _httpx.ReadTimeout("timed out")
+    try:
+        _om._call_ollama("gemma3:12b", {"num_ctx": 1}, messages=[])
+        _slow = None
+    except _MRE as error:
+        _slow = str(error)
+finally:
+    _om._CLIENT, _om._CAPPED_CLIENT = _real_clients
+
+check("running out of memory is explained, with what to change",
+      _oom and "enough free memory" in _oom and "qwen3:8b" in _oom and "Limits" in _oom,
+      f"got: {_oom!r}")
+check("a timeout is explained instead of 'Something went wrong'",
+      _slow and "didn't answer within 3 minutes" in _slow, f"got: {_slow!r}")
+check("capped calls get the longer timeout, uncapped ones the normal one",
+      _capped.used == 1 and _plain.used == 1 and _om._CAPPED_TIMEOUT_SECONDS >= 900)
+
+
+class _OutOfMemoryAgent:
+    mode = "fast"
+
+    def respond(self, message, image_path=None):
+        raise _MRE("There isn't enough free memory to load qwen3:8b with the current limits.")
+
+    def shutdown(self):
+        pass
+
+
+_real_agent2 = _webapp.agent
+_webapp.agent = _OutOfMemoryAgent()
+try:
+    _oom_reply = _TestClient(_webapp.app).post("/chat", json={"message": "Hi"}).json()
+finally:
+    _webapp.agent = _real_agent2
+check("the chat shows the memory explanation, marked as an error",
+      _oom_reply["error"] is True and "enough free memory" in _oom_reply["response"],
+      f"got: {_oom_reply}")
+
+# Switching mode unloads the old models before loading the new one, so
+# a tight GPU cap never holds two whole models in RAM at once.
+import core.agent as _agent_mod
+
+_events = []
+_switch = object.__new__(Agent)
+_switch.mode = "balanced"
+_switch._build_for_mode("balanced")
+_switch._warm_up = lambda: _events.append("load new")
+_real_run = _agent_mod.subprocess.run
+_agent_mod.subprocess.run = lambda args, check=False: _events.append(f"unload {args[2]}")
+try:
+    _switch.set_mode("fast")
+finally:
+    _agent_mod.subprocess.run = _real_run
+check("a mode switch unloads the old model before loading the new one",
+      _events and _events[-1] == "load new"
+      and any(e.startswith("unload gemma3") for e in _events[:-1]),
+      f"got: {_events}")
+
 
 _live = _hwmod.hardware()
 check("this machine's hardware is read without errors",
