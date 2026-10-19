@@ -731,6 +731,14 @@
   function syncLimitRow(row) {
     const on = row.querySelector(".limit-on").checked;
     const range = row.querySelector(".limit-range");
+
+    /* Nothing to choose: the mode needs all of it (see renderLimits). */
+    if (row.dataset.locked) {
+      range.disabled = true;
+      row.querySelector(".limit-value").textContent = "all needed";
+      return;
+    }
+
     range.disabled = !on || !range.max;
     row.querySelector(".limit-value").textContent = on && range.max
       ? range.value + " " + row.dataset.unit
@@ -769,10 +777,25 @@
       range.min = String(floor);
       range.step = row.dataset.step;
       range.max = ceiling ? String(ceiling) : "";
-      box.disabled = !ceiling;
+
+      /* When the mode's models need every bit of it - Ultra's 20B
+         gatherer on an 8 GB card - the lowest and highest settings are
+         the same. A slider with nowhere to go draws its handle at the
+         left and looks like it is set to the minimum, so the row says
+         plainly that there is no cap to choose instead. */
+      const locked = Boolean(ceiling) && floor >= ceiling;
+      row.dataset.locked = locked ? "1" : "";
+      // Kept in the layout (invisible) so the value stays in its column.
+      range.style.visibility = locked ? "hidden" : "";
+      row.title = locked
+        ? "The " + (data.mode || "current") + " mode's models need all " + ceiling +
+          " " + row.dataset.unit + " to fit in memory, so this can't be capped."
+        : "";
+
+      box.disabled = !ceiling || locked;
 
       const value = limits[name];
-      box.checked = Boolean(value) && Boolean(ceiling);
+      box.checked = Boolean(value) && Boolean(ceiling) && !locked;
       range.value = Math.max(value || ceiling || floor, floor);
       syncLimitRow(row);
     }
