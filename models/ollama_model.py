@@ -11,6 +11,7 @@ from models.base import BaseModel
 import re
 from config import OLLAMA_TIMEOUT_SECONDS, RESPONSE_MAX_TOKENS
 from services import resource_limits
+from core.repetition import collapse_repeats
 
 
 # A local generation should never hold the entire interface forever.
@@ -191,6 +192,12 @@ def _history_for_prompt(state):
         item = dict(stored)
         content = str(item.get("content") or "")
 
+        if item.get("role") == "assistant":
+            # A looping reply in the history is copied by every later
+            # turn, so only one copy of each repeated block is resent.
+            content, _ = collapse_repeats(content)
+            item["content"] = content
+
         if (
             item.get("role") == "assistant"
             and len(content) > MAX_ASSISTANT_PROMPT_CHARS
@@ -311,6 +318,31 @@ def _limit_options(model_name) -> dict:
     return options
 
 
+def _sampling_options(model_name, thinking, structured=False) -> dict:
+    """Qwen3's recommended sampling for the mode it is called in.
+
+    Ollama's qwen3 defaults are the THINKING-mode values (temperature
+    0.6, top_p 0.95) with no repetition penalty at all, but Athena calls
+    it with thinking off. For that mode Qwen recommends temperature 0.7,
+    top_p 0.8 and a presence penalty to stop endless repetition, which
+    quantised models are prone to.
+
+    The presence penalty is left out of structured (JSON) calls: it
+    penalises every token already used, and JSON repeats quotes, commas
+    and braces by design. Other model families keep their defaults.
+    """
+
+    if not str(model_name).startswith("qwen3") or thinking:
+        return {}
+
+    options = {"temperature": 0.7, "top_p": 0.8, "top_k": 20}
+
+    if not structured:
+        options["presence_penalty"] = 1.5
+
+    return options
+
+
 class OllamaModel(BaseModel):
 
     def __init__(self, model_name, keep_alive=-1):
@@ -342,7 +374,11 @@ class OllamaModel(BaseModel):
 
         messages.append(user_message)
 
-        options = {"num_ctx": NUM_CTX, **_limit_options(self.model_name)}
+        options = {
+            "num_ctx": NUM_CTX,
+            **_sampling_options(self.model_name, thinking=False),
+            **_limit_options(self.model_name),
+        }
 
         # `is not None` rather than a plain truth test: -1 means "no
         # limit" and 0 means "generate nothing", and both are real
@@ -378,7 +414,12 @@ class OllamaModel(BaseModel):
         think=None,
     ):
 
-        options = {"num_ctx": NUM_CTX, **_limit_options(self.model_name)}
+        options = {
+            "num_ctx": NUM_CTX,
+            **_sampling_options(self.model_name, thinking=bool(think),
+                                structured=bool(schema)),
+            **_limit_options(self.model_name),
+        }
 
         # `is not None` rather than a plain truth test: -1 means "no
         # limit" and 0 means "generate nothing", and both are real

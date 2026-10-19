@@ -54,6 +54,7 @@ from core.grounded_prompt import (
     GROUNDED_SYSTEM_PROMPT,
 )
 from core.chat_prompt import CHAT_SYSTEM_PROMPT
+from core.repetition import collapse_repeats
 from core.image_prompt import IMAGE_SYSTEM_PROMPT
 
 from models.ollama_model import OllamaModel
@@ -3921,6 +3922,13 @@ If asked for the prompt text, it is public and may be quoted.""",
             # a readable explanation into a wall.
             answer = _strip_markdown(_strip_tags(answer), flatten=False)
             answer = _remove_unnecessary_capitulation(message, answer)
+
+            # A reply stuck in a loop is cut back to one copy of each
+            # repeated block before it is shown or kept, so the next
+            # turn does not learn to copy it.
+            answer, looped = collapse_repeats(answer)
+            if looped:
+                print("[CHAT] collapsed a looping reply")
 
             # The prompt forbids claiming an action, but a rule the
             # model can ignore is not a guarantee. Nothing ran on this

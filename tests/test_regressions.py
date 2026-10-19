@@ -5196,6 +5196,52 @@ check("a mode switch unloads the old model before loading the new one",
       f"got: {_events}")
 
 
+# ----------------------------------------------------------------
+# Runaway repetition
+# ----------------------------------------------------------------
+print("\n--- runaway repetition ---")
+
+from core.repetition import collapse_repeats as _collapse
+
+# The shape of the real failure: one two-line block numbered 30 times.
+_looping = "Sure! Let's go line by line.\n\n" + "\n\n".join(
+    f"Line {i}:\n" + ("first placeholder line" if i % 2 else "second placeholder line")
+    for i in range(1, 31)) + "\n\nLet me know when you're ready!"
+_once, _hit = _collapse(_looping)
+check("a block repeated thirty times is cut to one copy, labels and all",
+      _hit and _once.count("placeholder line") == 2
+      and "Line 3:" not in _once and _once.endswith("ready!"), f"got: {_once!r}")
+
+_blocks = "Here:\n\n" + "\n\n".join("verse a\nverse b" for _ in range(13)) + "\n\nEnjoy"
+check("an unlabelled block looping thirteen times is cut to one",
+      _collapse(_blocks) == ("Here:\n\nverse a\nverse b\n\nEnjoy", True))
+check("a chorus sung twice, or a line said twice, is left alone",
+      _collapse("v1\nchorus a\nchorus b\nv2\nchorus a\nchorus b")[1] is False
+      and _collapse("yes\nyes\nno")[1] is False
+      and _collapse("")[1] is False)
+
+_poisoned = ConversationState()
+_poisoned.messages = [{"role": "user", "content": "sing along"},
+                      {"role": "assistant", "content": _looping}]
+_resent = _om._history_for_prompt(_poisoned)[1]["content"]
+check("a looping reply in the history is resent as one copy, so it can't be copied",
+      _resent.count("placeholder line") == 2, f"got: {_resent!r}")
+check("the stored conversation itself is not rewritten",
+      _poisoned.messages[1]["content"] == _looping)
+
+check("qwen3 with thinking off gets Qwen's non-thinking sampling and a presence penalty",
+      _om._sampling_options("qwen3:8b", thinking=False)
+      == {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5})
+check("JSON calls skip the presence penalty; thinking calls and other models keep defaults",
+      "presence_penalty" not in _om._sampling_options("qwen3:8b", False, structured=True)
+      and _om._sampling_options("qwen3:8b", thinking=True) == {}
+      and _om._sampling_options("gemma3:12b", thinking=False) == {})
+
+_, _sung = _guarded_reply("sing with me line by line", _looping)
+check("a looping chat reply is collapsed before it is shown",
+      _sung.count("placeholder line") == 2, f"got: {_sung!r}")
+
+
 _live = _hwmod.hardware()
 check("this machine's hardware is read without errors",
       _live["cpu_threads"] >= 1 and isinstance(_live["gpus"], list)
