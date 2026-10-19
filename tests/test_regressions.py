@@ -5717,6 +5717,8 @@ try:
     _bench.RUNNER = _FakeRunner()
     _real_agent4 = _webapp.agent
     _webapp.agent = _RetryAgent()
+    # No real mode, so Apply counts every model in these results.
+    _webapp.agent.mode = "probe"
     try:
         _bc = _TestClient(_webapp.app)
 
@@ -5870,6 +5872,68 @@ finally:
     _om._CLIENT, _webapp._effective_options, _webapp.agent = _real_client5, _real_eff5, _real_agent5
 check("Save reloads loaded models whose settings changed, and only those",
       _reloading == ["a"], f"got: {_reloading}")
+
+# The sliders follow the mode: only its own models count.
+_MODES_REAL = dict(_webapp.MODES)
+_webapp.MODES.clear()
+_webapp.MODES.update({
+    "probe-light": {"label": "Light", "planner": "small", "response": "small",
+                    "vision": "small", "code": "small"},
+    "probe-heavy": {"label": "Heavy", "planner": "big", "response": "big",
+                    "vision": "small", "code": "big", "composer": "Writer"},
+})
+_real_hw6, _real_current6, _real_lfile6 = _rl.hardware, _rl._current, _rl.LIMITS_FILE
+_real_tfile6, _real_rfile6 = _tuning.TUNING_FILE, _bench.RESULTS_FILE
+_real_writer6, _real_layout6 = _webapp._ultra_writer, _webapp._model_layout
+_mode_dir = Path(_btf.mkdtemp())
+_rl.LIMITS_FILE = _mode_dir / "resource_limits.json"
+_tuning.TUNING_FILE = _mode_dir / "tuning.json"
+_bench.RESULTS_FILE = _mode_dir / "benchmark.json"
+_tuning._cache = None
+_rl.hardware = lambda: {"cpu_threads": 16, "ram_gb": 15.3, "vram_gb": 8.0, "gpu": "Test"}
+_webapp._ultra_writer = lambda: {"label": "Writer"}
+_webapp._model_layout = lambda name: None
+try:
+    _rl._current = None
+    _rl.save({**_rl.DEFAULTS, "cpu_threads": 16})
+    _bench.RESULTS_FILE.write_text(_bjson.dumps({"models": {
+        "small": {"kind": "ollama", "configs": [], "recommended": {"threads": 4}},
+        "big": {"kind": "ollama", "configs": [], "recommended": {"threads": 6}},
+        "Writer": {"kind": "llama.cpp", "configs": [], "recommended": {"threads": 8}},
+    }}))
+    _floors6 = _rl.minimums(_rl.hardware(), [])
+    _light = _webapp._applied_limits(_webapp._recommended(), _floors6, "probe-light")
+    _heavy = _webapp._applied_limits(_webapp._recommended(), _floors6, "probe-heavy")
+    check("each mode's threads slider counts only that mode's models",
+          _light == {"cpu_threads": 4} and _heavy["cpu_threads"] == 8
+          and _heavy["cpu_cores"] == 8, f"got: {_light} / {_heavy}")
+
+    # Applied in the light mode, then switched to the heavy one and back.
+    _tuning.save(_webapp._recommended(), previous_limits={"cpu_threads": 16})
+    _rl.save({**_rl.DEFAULTS, "cpu_threads": 4})
+    _webapp._follow_mode("probe-light", "probe-heavy")
+    _in_heavy = _rl.load()
+    _webapp._follow_mode("probe-heavy", "probe-light")
+    _in_light = _rl.load()
+    check("switching modes moves the sliders to the new mode's values and back",
+          _in_heavy["cpu_threads"] == 8 and _in_heavy["cpu_cores"] == 8
+          and _in_light["cpu_threads"] == 4 and _in_light["cpu_cores"] is None,
+          f"got: {_in_heavy} / {_in_light}")
+    check("Undo still knows the values from before Apply",
+          _tuning.previous_limits() == {"cpu_threads": 16, "cpu_cores": None})
+
+    _rl.save({**_rl.DEFAULTS, "cpu_threads": 10})
+    _webapp._follow_mode("probe-light", "probe-heavy")
+    check("a slider the user moved after Apply stays where they put it",
+          _rl.load()["cpu_threads"] == 10)
+finally:
+    _webapp.MODES.clear()
+    _webapp.MODES.update(_MODES_REAL)
+    _rl.hardware, _rl._current, _rl.LIMITS_FILE = _real_hw6, _real_current6, _real_lfile6
+    _tuning.TUNING_FILE, _bench.RESULTS_FILE = _real_tfile6, _real_rfile6
+    _tuning._cache = None
+    _webapp._ultra_writer, _webapp._model_layout = _real_writer6, _real_layout6
+    _shutil.rmtree(_mode_dir, ignore_errors=True)
 
 # ----------------------------------------------------------------
 print("\n" + "=" * 55)

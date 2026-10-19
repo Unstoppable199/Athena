@@ -425,10 +425,21 @@ def modes():
     }
 
 
-def _mode_floors() -> dict:
-    """Minimum caps for the current mode's Ollama models on this machine."""
+def _mode_models(mode) -> set:
+    """The Ollama models a mode uses."""
 
-    names = agent.models_in_use() if hasattr(agent, "models_in_use") else set()
+    config = MODES.get(mode) or {}
+    return {config[role] for role in ("planner", "response", "vision", "code") if config.get(role)}
+
+
+def _mode_floors(mode=None) -> dict:
+    """Minimum caps for a mode's Ollama models (the current mode's by
+    default) on this machine."""
+
+    if mode is not None:
+        names = _mode_models(mode)
+    else:
+        names = agent.models_in_use() if hasattr(agent, "models_in_use") else set()
     sizes = [model_size_gb(name) for name in names]
 
     return resource_limits.minimums(resource_limits.hardware(), sizes)
@@ -607,14 +618,22 @@ def stop_benchmark():
     return _benchmark_report()
 
 
-def _applied_limits(recommended: dict, floors: dict) -> dict:
-    """Slider values that match the applied settings.
+def _applied_limits(recommended: dict, floors: dict, mode=None) -> dict:
+    """Slider values that match the applied settings for a mode (the
+    current one by default).
 
-    Each cap is the most any model was tuned to, so every model still
-    gets its own value: threads from all of them, GPU memory from the
-    layers each Ollama model keeps on the GPU, cores and RAM from Ultra's
-    writer. A model that needs the whole GPU leaves that slider alone.
+    Each cap is the most any of the mode's models was tuned to, so each
+    still gets its own value: threads from all of them, GPU memory from
+    the layers each Ollama model keeps on the GPU, cores and RAM from
+    Ultra's writer. A model that needs the whole GPU leaves that slider
+    alone. Other modes' models don't count: Ultra's 6 threads are no
+    reason for Balanced's slider to read 6.
     """
+
+    mode = mode or getattr(agent, "mode", None)
+    if mode in MODES:
+        keep = _mode_models(mode) | {MODES[mode].get("composer")}
+        recommended = {name: rec for name, rec in recommended.items() if name in keep}
 
     hw = resource_limits.hardware()
     writer_label = (_ultra_writer() or {}).get("label")
@@ -651,6 +670,42 @@ def _applied_limits(recommended: dict, floors: dict) -> dict:
         caps["ram_gb"] = max(writer["ram_gb"], floors["ram_gb"])
 
     return caps
+
+
+def _follow_mode(old: str, new: str):
+    """Move the sliders to the new mode's recommended values.
+
+    Only while the recommendation is applied and the sliders still sit
+    at the old mode's values; a slider the user has moved since is left
+    where they put it. Runs before the switch, so the new mode's models
+    load with their own settings.
+    """
+
+    recommended = _recommended()
+    if not recommended or tuning.load() != recommended:
+        return
+
+    current = resource_limits.load()
+    old_caps = _applied_limits(recommended, _mode_floors(old), old)
+    if any(current.get(k) != v for k, v in old_caps.items()):
+        return
+
+    floors = _mode_floors(new)
+    new_caps = _applied_limits(recommended, floors, new)
+
+    # A slider this mode doesn't set goes back to the user's own value;
+    # one it sets for the first time is remembered for Undo.
+    previous = {k: v for k, v in (tuning.previous_limits() or {}).items() if k in _APPLIED_SLIDERS}
+    for key in new_caps:
+        previous.setdefault(key, current.get(key))
+    restored = {k: previous[k] for k in old_caps if k not in new_caps and k in previous}
+
+    try:
+        resource_limits.save({**current, **restored, **new_caps}, floors=floors)
+    except ValueError as error:
+        print(f"[BENCHMARK] could not move the sliders for {new}: {error}")
+        return
+    tuning.save(recommended, previous_limits=previous)
 
 
 @app.post("/benchmark/apply")
@@ -789,6 +844,17 @@ def _reload_changed(before: dict) -> list:
     return names
 
 
+def _restore_limits(limits: dict, previous):
+    """Put the sliders back as they were before a failed mode switch."""
+
+    try:
+        resource_limits.save(limits, floors=_mode_floors())
+        if tuning.load():
+            tuning.save(tuning.load(), previous_limits=previous)
+    except Exception as error:
+        print(f"[LIMITS] could not restore the limits: {error}")
+
+
 @app.post("/mode")
 def set_mode(request: ModeRequest):
     """Switch modes, which swaps the loaded model.
@@ -835,16 +901,25 @@ def set_mode(request: ModeRequest):
         started = time.perf_counter()
         PROGRESS.set(f"Switching to {MODES[wanted]['label']}")
 
+        saved_limits = resource_limits.load()
+        saved_previous = tuning.previous_limits()
+        try:
+            _follow_mode(agent.mode, wanted)
+        except Exception as error:
+            print(f"[BENCHMARK] could not move the sliders: {error}")
+
         try:
             agent.set_mode(wanted)
 
         except ModelResourceError as error:
             print(f"[ERROR] mode switch failed: {error}")
+            _restore_limits(saved_limits, saved_previous)
             return {"ok": False, "error": str(error), "mode": agent.mode}
 
         except Exception:
             print("[ERROR] mode switch failed:")
             traceback.print_exc()
+            _restore_limits(saved_limits, saved_previous)
             return {"ok": False, "error": "That mode couldn't be loaded.",
                     "mode": agent.mode}
 
