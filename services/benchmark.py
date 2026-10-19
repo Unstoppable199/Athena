@@ -6,7 +6,14 @@ the model slows by more than 5%; the lowest value before that is
 recommended, and the rest is left free for the user's other programs.
 One resource at a time, each winner carried into the next:
 
-    Ollama models
+    Fast, Balanced and Max, through Athena itself: each step is one
+    complete answer to the same question (routing, any tools, the
+    evidence check), with the step's caps on the whole mode, and speed is
+    writing speed over every model call in the answer. Same stages as
+    below, without batch size; GPU layers are those of the mode's main
+    model.
+
+    Ollama models (Ultra's gatherer)
       1. threads      every thread, then fewer, down to 4
       2. GPU layers   stepped UP from two below what should fit, one
                       layer at a time, until writing slows: the card
@@ -54,7 +61,7 @@ from datetime import datetime
 from pathlib import Path
 
 from config import WORKSPACE_DIR
-from services import runner_limits
+from services import resource_limits, runner_limits, tuning
 from services.telemetry import Telemetry
 from services.resource_limits import (MIN_CPU_THREADS, MIN_RAM_GB, VRAM_MARGIN_GB,
                                       apply_ram_cap, as_profile, gpu_need_gb, layers_within)
@@ -75,6 +82,10 @@ TOLERANCE = 0.05
 # Ollama's default).
 OLLAMA_BATCHES = (1024, 512, 256)
 DEFAULT_BATCH = 512
+
+# The question each mode answers at every step: short, no tools, so the
+# steps measure the models rather than the web.
+MODE_PROBE = "Explain in about 120 words why the sky is blue, as you would to a curious 12-year-old."
 
 # Fractions of the machine's RAM tried as a cap on Ultra's writer.
 RAM_FRACTIONS = (0.75, 0.5, 0.25)
@@ -328,13 +339,58 @@ def recommend_ollama(configs: list) -> dict:
     return recommended
 
 
+def recommend_mode(entries: list, profile=None) -> dict:
+    """A mode's settings from its answers: the fewest threads, cores and
+    RAM that kept full speed, and the GPU layer count that wrote fastest
+    (one below it when one more overflowed the card), unless Ollama's
+    own split was faster."""
+
+    rec = {}
+    speed = lambda e: e.get("write_tps") or 0
+
+    threads = [e for e in entries if e.get("stage") == "threads" and e.get("write_tps")]
+    if not threads:
+        return rec
+    top = max(speed(e) for e in threads)
+    rec["threads"] = lowest_keeping_up(threads, "value", top, key="write_tps")["value"]
+
+    gpu = [e for e in entries if e.get("stage") == "gpu" and e.get("write_tps")]
+    forced = [e for e in gpu if isinstance(e.get("value"), int)]
+    ollama = max((speed(e) for e in gpu if e.get("value") == "ollama"), default=None)
+    if forced:
+        fastest = max(forced, key=speed)
+        if any(e["value"] > fastest["value"] for e in forced):
+            below = [e for e in forced if e["value"] == fastest["value"] - 1]
+            if below:
+                fastest = max(below, key=speed)
+        if ollama is None or speed(fastest) >= ollama * (1 - TOLERANCE):
+            rec["gpu_layers"] = fastest["value"]
+            rec["write_tps"] = fastest["write_tps"]
+            if profile:
+                rec["vram_gb"] = round(gpu_need_gb(profile, fastest["value"]), 2)
+
+    for stage, field in (("cores", "cores"), ("ram", "ram_gb")):
+        rows = [e for e in entries if e.get("stage") == stage and e.get("write_tps")]
+        if not rows:
+            continue
+        chosen = lowest_keeping_up([e for e in rows if e.get("value") is not None], "value",
+                                   max(speed(e) for e in rows), key="write_tps")
+        if chosen:
+            rec[field] = chosen["value"]
+            rec["write_tps"] = chosen["write_tps"]
+
+    return rec
+
+
 def describe(recommended: dict) -> str:
     """A recommendation in words, for logs and the panel."""
 
     parts = []
     if recommended.get("threads"):
         parts.append(f"{recommended['threads']} threads")
-    if recommended.get("vram_gb"):
+    if recommended.get("gpu_layers") is not None:
+        parts.append(f"{recommended['gpu_layers']} GPU layers")
+    elif recommended.get("vram_gb"):
         parts.append(f"{recommended['vram_gb']:g} GB GPU")
     elif recommended.get("num_gpu") is not None:
         parts.append(f"{recommended['num_gpu']} GPU layers")
@@ -583,13 +639,14 @@ class BenchmarkRunner:
 
     def start(self, models, hardware, include_writer=False, writer=None,
               ollama_client=None, base_options=None, before_writer=None,
-              hold=None, release=None, layout=None) -> bool:
+              hold=None, release=None, layout=None, modes=(), mode_env=None) -> bool:
         """Begin a run. False if one is already going.
 
         `hold`/`release` take and give back Athena's turn lock around the
         whole run, so no reply competes with the benchmark for the GPU.
         `layout(model)` gives the model's GPU profile (or (layers,
-        size_gb)) for the GPU-layer stage.
+        size_gb)) for the GPU-layer stage. `modes` are measured through
+        Athena with the callables in `mode_env` (see _bench_mode).
         """
 
         with self._lock:
@@ -601,7 +658,8 @@ class BenchmarkRunner:
             per_model = 2 * len(threads) + 6 + len(OLLAMA_BATCHES) + len(RAM_FRACTIONS)
             writer_steps = (1 + 2 * len(threads) + len(RAM_FRACTIONS) + 2
                             if include_writer and writer else 0)
-            total = len(models) * per_model + writer_steps
+            per_mode = 2 * len(threads) + 8 + len(RAM_FRACTIONS)
+            total = len(models) * per_model + writer_steps + (len(modes) * per_mode if mode_env else 0)
             self._stop.clear()
             self.state = {"running": True, "step": "Starting", "done": 0, "total": total,
                           "error": None, "started_at": time.time()}
@@ -610,7 +668,7 @@ class BenchmarkRunner:
             target=self._run,
             args=(models, hardware, threads, include_writer, writer, ollama_client,
                   base_options or (lambda model: {}), before_writer, hold, release,
-                  layout or (lambda model: None)),
+                  layout or (lambda model: None), list(modes) if mode_env else [], mode_env),
             daemon=True,
         )
         thread.start()
@@ -865,11 +923,154 @@ class BenchmarkRunner:
 
         return rows
 
+    def _bench_mode(self, mode, env, hardware, client) -> dict:
+        """Step a mode's caps through complete answers to MODE_PROBE.
+
+        `env` holds what this needs from Athena: make_agent(mode),
+        main_model(mode), models(mode), profile(model), floors(mode),
+        start_turn(), set_auto_layers(bool), on_fresh(), observers (a list
+        that gets a callback for every Ollama call) and labels.
+        """
+
+        label = (env.get("labels") or {}).get(mode, mode)
+        main = env["main_model"](mode)
+        profile = env["profile"](main)
+        floors = env["floors"](mode)
+        entries, calls = [], []
+
+        def observe(model, options, response, started, ended):
+            calls.append({
+                "model": model, "num_gpu": options.get("num_gpu"), "num_thread": options.get("num_thread"),
+                "prompt_tokens": response.get("prompt_eval_count"),
+                "prompt_seconds": round((response.get("prompt_eval_duration") or 0) / 1e9, 3),
+                "output_tokens": response.get("eval_count"),
+                "output_seconds": round((response.get("eval_duration") or 0) / 1e9, 3),
+                "load_seconds": round((response.get("load_duration") or 0) / 1e9, 3),
+                "started": started, "ended": ended,
+            })
+
+        tuning.OVERRIDE = {}
+        resource_limits._current = dict(resource_limits.DEFAULTS)
+        env["observers"].append(observe)
+        try:
+            self.state["step"] = f"{label}: loading"
+            unload_all(client)
+            agent = env["make_agent"](mode)
+
+            def ask(stage, setting, caps, forced=None, auto=True, fresh=False):
+                self._check_stop()
+                self.state["step"] = f"{label}: {setting}"
+                if fresh:
+                    unload_all(client)
+                    env["on_fresh"]()
+                resource_limits._current = {**resource_limits.DEFAULTS, **caps}
+                tuning.OVERRIDE = {main: {"num_gpu": forced}} if forced is not None else {}
+                env["set_auto_layers"](auto)
+                calls.clear()
+                agent.new_conversation()
+                env["start_turn"]()
+
+                started, error = time.time(), None
+                try:
+                    answer = agent.respond(MODE_PROBE)
+                except Exception as exc:
+                    answer, error = "", f"{type(exc).__name__}: {exc}"
+                ended = time.time()
+
+                written = sum(c["output_tokens"] or 0 for c in calls)
+                seconds = sum(c["output_seconds"] or 0 for c in calls)
+                entry = {"stage": stage, "setting": setting, "caps": dict(caps), "layers": forced,
+                         "auto_layers": auto, "write_tps": round(written / seconds, 2) if seconds else None,
+                         "output_tokens": written, "model_calls": len(calls),
+                         "wall_seconds": round(ended - started, 2), "error": error}
+                self.record({"kind": "mode", "mode": mode, **entry, "question": MODE_PROBE,
+                             "answer": answer, "calls": list(calls), "started": started, "ended": ended},
+                            started, ended)
+                entries.append(entry)
+                self.state["done"] += 1
+                return entry
+
+            def again(entry, *args, **kwargs):
+                self.state["total"] += 1
+                repeat = ask(*args, **kwargs)
+                repeat["value"] = entry["value"]
+                return repeat
+
+            def step(stage, values, setting, caps_for, forced=None, baseline=None):
+                tried = [baseline] if baseline else []
+                for value in values:
+                    entry = ask(stage, setting(value), caps_for(value), forced)
+                    entry["value"] = value
+                    tried.append(entry)
+                    if slowed(tried, "write_tps"):
+                        repeat = again(entry, stage, setting(value) + " (again)", caps_for(value), forced)
+                        if (repeat.get("write_tps") or 0) > (entry.get("write_tps") or 0):
+                            tried[-1] = repeat
+                        if slowed(tried, "write_tps"):
+                            break
+
+            # 1. Threads, from every thread down.
+            step("threads", thread_steps(hardware, floor=floors["cpu_threads"]),
+                 lambda n: f"{n} threads", lambda n: {"cpu_threads": n})
+            rec = recommend_mode(entries, profile)
+            if not rec:
+                return {"kind": "mode", "main": main, "models": sorted(env["models"](mode)),
+                        "configs": entries, "recommended": {}}
+            caps = {"cpu_threads": rec["threads"]}
+
+            # 2. GPU layers: Ollama's own split and Athena's whole-card
+            # default, each from a fresh load, then the main model's layers
+            # stepped up until the card overflows.
+            ask("gpu", "Ollama's split", caps, auto=False, fresh=True)["value"] = "ollama"
+            ask("gpu", "whole card", caps, fresh=True)["value"] = "default"
+            if profile:
+                tried = []
+                for layers in layer_steps_up(profile, hardware.get("vram_gb")):
+                    entry = ask("gpu", f"{layers} GPU layers", caps, forced=layers)
+                    entry["value"] = layers
+                    tried.append(entry)
+                    if slowed(tried, "write_tps"):
+                        repeat = again(entry, "gpu", f"{layers} GPU layers (again)", caps, forced=layers)
+                        if (repeat.get("write_tps") or 0) > (entry.get("write_tps") or 0):
+                            tried[-1] = repeat
+                        if slowed(tried, "write_tps"):
+                            break
+            rec = recommend_mode(entries, profile)
+            forced = rec.get("gpu_layers")
+
+            # 3. Cores, then 4. RAM, each from a run without that limit.
+            cores = core_steps(hardware, rec["threads"])
+            if cores:
+                base = ask("cores", "all cores", caps, forced)
+                base["value"] = None
+                step("cores", cores, lambda c: f"{c} cores", lambda c: {**caps, "cpu_cores": c}, forced, base)
+            rec = recommend_mode(entries, profile)
+            if rec.get("cores"):
+                caps["cpu_cores"] = rec["cores"]
+
+            rams = ram_steps(hardware.get("ram_gb"), floor=floors.get("ram_gb", MIN_RAM_GB))
+            if rams:
+                base = ask("ram", "no RAM cap", caps, forced)
+                base["value"] = None
+                step("ram", rams, lambda r: f"RAM {r:g} GB", lambda r: {**caps, "ram_gb": r}, forced, base)
+
+            return {"kind": "mode", "main": main, "models": sorted(env["models"](mode)),
+                    "configs": entries, "recommended": recommend_mode(entries, profile)}
+        finally:
+            env["observers"].remove(observe)
+            tuning.OVERRIDE = None
+            resource_limits._current = None
+            env["set_auto_layers"](True)
+
     def _run(self, models, hardware, threads, include_writer, writer, client,
-             base_options, before_writer, hold, release, layout):
+             base_options, before_writer, hold, release, layout, modes=(), mode_env=None):
 
         results = load_results()
-        measured = dict(results.get("models") or {})
+        # Of earlier results, only the writer's is kept: models measured on
+        # their own by earlier versions are dropped.
+        measured = {name: data for name, data in (results.get("models") or {}).items()
+                    if isinstance(data, dict) and data.get("kind") == "llama.cpp"}
+        measured_modes = dict(results.get("modes") or {})
 
         try:
             self.open_log()
@@ -880,6 +1081,11 @@ class BenchmarkRunner:
             if hold:
                 hold()
 
+            for mode in modes:
+                measured_modes[mode] = self._bench_mode(mode, mode_env, hardware, client)
+                _save_results({**results, "run_at": datetime.now().isoformat(timespec="minutes"),
+                               "models": measured, "modes": measured_modes})
+
             for model in models:
                 measured[model] = self._bench_model(client, model, threads, base_options, layout,
                                                     hardware)
@@ -888,7 +1094,7 @@ class BenchmarkRunner:
             # lose these.
             if models:
                 _save_results({**results, "run_at": datetime.now().isoformat(timespec="minutes"),
-                               "models": measured})
+                               "models": measured, "modes": measured_modes})
 
             if include_writer and writer:
                 self._check_stop()
@@ -912,10 +1118,11 @@ class BenchmarkRunner:
                 "hardware": {k: hardware.get(k) for k in
                              ("cpu", "cpu_threads", "cpu_physical", "gpu", "vram_gb", "ram_gb")},
                 "models": measured,
+                "modes": measured_modes,
             }
             _save_results(results)
             self.record({"kind": "finish", "recommended": {
-                name: data.get("recommended") for name, data in measured.items()}})
+                name: data.get("recommended") for name, data in {**measured, **measured_modes}.items()}})
             self.state["done"] = self.state["total"]
             self.state["step"] = "Finished"
 

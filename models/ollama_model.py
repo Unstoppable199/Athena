@@ -42,6 +42,11 @@ _OUT_OF_MEMORY = re.compile(
 )
 
 
+# Called after every Ollama call as f(model, options, response, started,
+# ended); the benchmark uses it to time each call inside an answer.
+CALL_OBSERVERS = []
+
+
 def _limit_runner():
     try:
         runner_limits.apply(resource_limits.load())
@@ -60,8 +65,14 @@ def _call_ollama(model_name, options, **request):
     # call for a model already loaded and after it for one just loaded.
     _limit_runner()
     try:
+        started = time.time()
         response = client.chat(model=model_name, options=options, **request)
         _limit_runner()
+        for observe in list(CALL_OBSERVERS):
+            try:
+                observe(model_name, options, response, started, time.time())
+            except Exception as error:
+                print(f"[OLLAMA] call observer failed: {error}")
         return response
 
     except ResponseError as error:

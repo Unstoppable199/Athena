@@ -705,10 +705,9 @@
   /* ---------------------------------------------------------------
      Resource limits.
 
-     Each capped number is a slider plus a "cap" checkbox. The slider's
-     range comes from what the server detected on this machine, so the
-     largest value on offer is always something the hardware has.
-     Unticked sends null, which the server reads as "no limit".
+     Each limit is a slider whose range comes from what the server
+     detected on this machine. The top of the slider is "no cap" and is
+     sent as null, which the server reads as "no limit".
      --------------------------------------------------------------- */
 
   const limitsPanel = document.getElementById("limits-panel");
@@ -728,8 +727,13 @@
     };
   }
 
+  /* Below the top of its slider, a row caps something. */
+  function isCapped(row) {
+    const range = row.querySelector(".limit-range");
+    return Boolean(range.max) && !row.dataset.locked && Number(range.value) < Number(range.max);
+  }
+
   function syncLimitRow(row) {
-    const on = row.querySelector(".limit-on").checked;
     const range = row.querySelector(".limit-range");
 
     /* Nothing to choose: the mode needs all of it (see renderLimits). */
@@ -739,10 +743,10 @@
       return;
     }
 
-    range.disabled = !on || !range.max;
-    row.querySelector(".limit-value").textContent = on && range.max
-      ? range.value + " " + row.dataset.unit
-      : (range.max ? "no cap" : "n/a");
+    range.disabled = !range.max;
+    row.querySelector(".limit-value").textContent = !range.max
+      ? "n/a"
+      : (isCapped(row) ? range.value + " " + row.dataset.unit : "no cap");
   }
 
   function renderLimits(data) {
@@ -762,7 +766,6 @@
     for (const row of limitRows) {
       const name = row.dataset.limit;
       const range = row.querySelector(".limit-range");
-      const box = row.querySelector(".limit-on");
       const ceiling = ceilings[name];
 
       /* The server's floor is the lowest setting that still works for
@@ -770,9 +773,13 @@
          times out - so the slider simply stops there. */
       const floor = (data.minimums && data.minimums[name]) || Number(row.dataset.min);
 
+      /* The top step is "no cap". It is rounded up to a whole step, or a
+         machine with 15.3 GB of RAM and 0.5 GB steps could never reach
+         it: the slider would stop at 15. */
+      const step = Number(row.dataset.step);
       range.min = String(floor);
       range.step = row.dataset.step;
-      range.max = ceiling ? String(ceiling) : "";
+      range.max = ceiling ? String(floor + Math.ceil((ceiling - floor) / step - 1e-9) * step) : "";
 
       /* When the mode's models need every bit of it - Ultra's 20B
          gatherer on an 8 GB card - the lowest and highest settings are
@@ -788,11 +795,8 @@
           " " + row.dataset.unit + " to fit in memory, so this can't be capped."
         : "";
 
-      box.disabled = !ceiling || locked;
-
       const value = limits[name];
-      box.checked = Boolean(value) && Boolean(ceiling) && !locked;
-      range.value = Math.max(value || ceiling || floor, floor);
+      range.value = value && ceiling && !locked ? Math.max(value, floor) : (range.max || floor);
       syncLimitRow(row);
     }
 
@@ -850,7 +854,8 @@
   function describeSettings(rec) {
     return [
       rec.threads ? rec.threads + " threads" : null,
-      rec.vram_gb ? rec.vram_gb + " GB GPU"
+      rec.gpu_layers !== undefined && rec.gpu_layers !== null ? rec.gpu_layers + " GPU layers"
+        : rec.vram_gb ? rec.vram_gb + " GB GPU"
         : (rec.num_gpu !== undefined && rec.num_gpu !== null ? rec.num_gpu + " GPU layers" : null),
       rec.cores ? rec.cores + " cores" : null,
       rec.num_batch ? "batch " + rec.num_batch : null,
@@ -887,8 +892,7 @@
     return limitRows.every((row) => {
       const name = row.dataset.limit;
       if (!(name in wanted)) return true;
-      const on = row.querySelector(".limit-on").checked;
-      return on && Number(row.querySelector(".limit-range").value) === Number(wanted[name]);
+      return isCapped(row) && Number(row.querySelector(".limit-range").value) === Number(wanted[name]);
     });
   }
 
@@ -905,14 +909,19 @@
   function renderBenchmark(data) {
     benchData = data;
     benchRunning = Boolean(data.running);
-    const models = (data.results && data.results.models) || {};
-    const names = Object.keys(models);
+    /* Only Ultra's writer is measured on its own; any other model's
+       result is from an earlier version and isn't shown. */
+    const models = Object.fromEntries(Object.entries((data.results && data.results.models) || {})
+      .filter(([, d]) => d && d.kind === "llama.cpp"));
+    const measuredModes = (data.results && data.results.modes) || {};
+    const names = Object.keys(models).concat(Object.keys(measuredModes));
 
     benchResults.innerHTML = "";
 
-    /* One row per mode, for the model that writes its answers. Ultra
-       shows its gatherer and, once measured, its 235B writer. */
-    const modes = (data.modes || []).filter((m) => models[m.model] || models[m.writer]);
+    /* One row per mode. Fast, Balanced and Max were measured as modes;
+       Ultra shows its gatherer and, once measured, its 235B writer. */
+    const modes = (data.modes || []).filter((m) => measuredModes[m.name] || models[m.writer]);
+    const modeRec = (mode) => (measuredModes[mode.name] || {}).recommended || null;
     const settingsOf = (name) => (models[name] || {}).recommended || null;
     const short = (rec) => rec ? describeSettings(rec) : "-";
 
@@ -922,14 +931,18 @@
 
       for (const mode of modes) {
         const parts = [];
-        if (models[mode.model]) parts.push(short(settingsOf(mode.model)));
-        if (mode.writer && models[mode.writer]) parts.push("writer: " + short(settingsOf(mode.writer)));
-
-        const speedSource = mode.writer && models[mode.writer] ? models[mode.writer] : models[mode.model];
+        let speed = null;
+        if (modeRec(mode)) {
+          parts.push(short(modeRec(mode)));
+          speed = modeRec(mode).write_tps ?? null;
+        } else if (mode.writer && models[mode.writer]) {
+          parts.push("writer: " + short(settingsOf(mode.writer)));
+          speed = recommendedSpeed(models[mode.writer]);
+        }
 
         benchResults.appendChild(benchCell(mode.label, "bench-model"));
         benchResults.appendChild(benchCell(parts.join(" · ") || "-", "bench-num"));
-        benchResults.appendChild(benchCell(fmtRate(speedSource ? recommendedSpeed(speedSource) : null), "bench-num"));
+        benchResults.appendChild(benchCell(fmtRate(speed), "bench-num"));
       }
 
       if (data.results.run_at) {
@@ -946,10 +959,12 @@
     const byThreads = {};
     const gpuLayers = [];
     for (const mode of modes) {
-      const rec = settingsOf(mode.model);
+      const rec = modeRec(mode);
       if (!rec) continue;
       if (rec.threads) (byThreads[rec.threads] = byThreads[rec.threads] || []).push(mode.label);
-      if (rec.vram_gb) {
+      if (rec.gpu_layers !== undefined && rec.gpu_layers !== null) {
+        gpuLayers.push(mode.label + " " + rec.gpu_layers + " layers" + (rec.vram_gb ? " (" + rec.vram_gb + " GB)" : ""));
+      } else if (rec.vram_gb) {
         gpuLayers.push(mode.label + " " + rec.vram_gb + " GB");
       } else if (rec.num_gpu !== undefined && rec.num_gpu !== null) {
         gpuLayers.push(mode.label + " " + rec.num_gpu + " layers");
@@ -1031,9 +1046,8 @@
     const body = { low_priority: lowPriorityBox.checked };
 
     for (const row of limitRows) {
-      const on = row.querySelector(".limit-on").checked;
       const value = Number(row.querySelector(".limit-range").value);
-      body[row.dataset.limit] = on ? value : null;
+      body[row.dataset.limit] = isCapped(row) ? value : null;
     }
     return body;
   }
@@ -1075,7 +1089,6 @@
   }
 
   for (const row of limitRows) {
-    row.querySelector(".limit-on").addEventListener("change", () => { syncLimitRow(row); syncBenchButton(); });
     row.querySelector(".limit-range").addEventListener("input", () => { syncLimitRow(row); syncBenchButton(); });
   }
 

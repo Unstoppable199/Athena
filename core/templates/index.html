@@ -351,9 +351,9 @@
 
   .limit-row {
     display: grid;
-    /* SIZE: name, slider, value. The slider is a fixed, modest width;
-       the name takes whatever is left. */
-    grid-template-columns: 1fr 170px 130px;
+    /* SIZE: name, slider, value. The slider takes a fixed, generous
+       width; the name takes whatever is left. */
+    grid-template-columns: 1fr 300px 120px;
     align-items: center;
     gap: 12px;
   }
@@ -429,8 +429,8 @@
   .bench-results {
     display: grid;
     grid-template-columns: 1fr auto auto;
-    gap: 6px 18px;
-    font-size: 16px;
+    gap: 8px 18px;
+    font-size: 18px;      /* SIZE: benchmark results */
     color: var(--muted);
   }
 
@@ -443,7 +443,7 @@
     text-transform: uppercase;
   }
 
-  .bench-results .bench-model { color: var(--text); overflow-wrap: anywhere; }
+  .bench-results .bench-model { color: var(--text); font-size: 19px; font-weight: 500; overflow-wrap: anywhere; }
   .bench-results .bench-num { text-align: right; font-family: var(--font-mono); white-space: nowrap; }
   .bench-results .bench-when { grid-column: 1 / -1; font-size: 14px; }
 
@@ -1864,7 +1864,7 @@
            the panel itself is only the controls. -->
       <div class="limit-row" data-limit="vram_gb" data-unit="GB" data-min="1" data-step="0.5">
         <div class="limit-name">
-          <label><input type="checkbox" class="limit-on"> GPU memory</label>
+          <span class="limit-label">GPU memory</span>
           <button class="info-btn" type="button" aria-controls="tip-vram"
                   aria-expanded="false" aria-label="About GPU memory">i</button>
         </div>
@@ -1878,7 +1878,7 @@
 
       <div class="limit-row" data-limit="cpu_threads" data-unit="threads" data-min="1" data-step="1">
         <div class="limit-name">
-          <label><input type="checkbox" class="limit-on"> CPU threads</label>
+          <span class="limit-label">CPU threads</span>
           <button class="info-btn" type="button" aria-controls="tip-threads"
                   aria-expanded="false" aria-label="About CPU threads">i</button>
         </div>
@@ -1892,7 +1892,7 @@
 
       <div class="limit-row" data-limit="cpu_cores" data-unit="cores" data-min="1" data-step="1">
         <div class="limit-name">
-          <label><input type="checkbox" class="limit-on"> CPU cores</label>
+          <span class="limit-label">CPU cores</span>
           <button class="info-btn" type="button" aria-controls="tip-cores"
                   aria-expanded="false" aria-label="About CPU cores">i</button>
         </div>
@@ -1905,7 +1905,7 @@
 
       <div class="limit-row" data-limit="ram_gb" data-unit="GB" data-min="2" data-step="0.5">
         <div class="limit-name">
-          <label><input type="checkbox" class="limit-on"> RAM</label>
+          <span class="limit-label">RAM</span>
           <button class="info-btn" type="button" aria-controls="tip-ram"
                   aria-expanded="false" aria-label="About RAM">i</button>
         </div>

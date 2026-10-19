@@ -5865,9 +5865,11 @@ try:
         _real_writer = _webapp._ultra_writer
         _webapp._model_layout = lambda name: (24, 12.0) if name == "qwen3:8b" else None
         _webapp._ultra_writer = lambda: {"label": "W"}
-        _bench.RESULTS_FILE.write_text(_bjson.dumps({"run_at": "2026-10-19T15:00", "models": {
-            "qwen3:8b": {"kind": "ollama", "configs": [], "recommended": {
-                "threads": 8, "num_gpu": 10, "vram_gb": 6.0, "cores": 8, "ram_gb": 9.0}},
+        _bench.RESULTS_FILE.write_text(_bjson.dumps({"run_at": "2026-10-19T15:00", "modes": {
+            "probe": {"kind": "mode", "main": "qwen3:8b", "models": ["qwen3:8b"], "configs": [],
+                      "recommended": {"threads": 8, "gpu_layers": 10, "vram_gb": 6.0,
+                                      "cores": 8, "ram_gb": 9.0}},
+        }, "models": {
             "W": {"kind": "llama.cpp", "configs": [], "recommended": {
                 "threads": 6, "cores": 6, "ram_gb": 7.5}},
         }}))
@@ -5882,9 +5884,10 @@ try:
               and _set["cpu_threads"] == 8 and _set["ram_gb"] == 9.0, f"got: {_set}")
         check("Undo puts every slider back", _rl.load()["cpu_threads"] == 12
               and _rl.load()["vram_gb"] is None and _rl.load()["ram_gb"] is None)
-        _bench.RESULTS_FILE.write_text(_bjson.dumps({"run_at": "2026-10-19T15:00", "models": {
-            "qwen3:8b": {"kind": "ollama", "configs": [], "recommended": {"threads": 8, "num_gpu": 10}},
-            "gpt-oss:20b": {"kind": "ollama", "configs": [], "recommended": {"threads": 6}},
+        # A mode whose fastest GPU placement was Ollama's own: no layer count.
+        _bench.RESULTS_FILE.write_text(_bjson.dumps({"run_at": "2026-10-19T15:00", "modes": {
+            "probe": {"kind": "mode", "main": "qwen3:8b", "models": ["qwen3:8b"], "configs": [],
+                      "recommended": {"threads": 8}},
         }}))
         _webapp._model_layout = lambda name: (24, 12.0) if name == "qwen3:8b" else None
         try:
@@ -5924,13 +5927,14 @@ try:
         }}))
         _applied = _bc.post("/benchmark/apply", json={"apply": True}).json()
         check("Apply uses every model's recommendation",
-              _applied["applied"] == {"qwen3:8b": {"threads": 8}, "W": {"threads": 16, "ubatch": 2048}})
+              _applied["applied"]["models"] == {"W": {"threads": 16, "ubatch": 2048}})
         check("Apply sets the threads slider to the most any model was tuned to",
               _rl.load()["cpu_threads"] == 16
               and _applied["limits_report"]["limits"]["cpu_threads"] == 16)
         _bc.post("/benchmark/apply", json={"apply": True})
         _undone = _bc.post("/benchmark/apply", json={"apply": False}).json()
-        check("Undo goes back to the defaults", _undone["applied"] == {} and _tuning.load() == {})
+        check("Undo goes back to the defaults",
+              _undone["applied"] == {"models": {}, "modes": {}} and _tuning.load() == {})
         check("Undo puts the threads slider back, even after applying twice",
               _rl.load()["cpu_threads"] == 12)
         check("results stay available after Undo", "qwen3:8b" in _undone["results"]["models"])
@@ -6013,6 +6017,87 @@ finally:
 check("Save reloads loaded models whose settings changed, and only those",
       _reloading == ["a"], f"got: {_reloading}")
 
+# The limits are plain sliders: the top of each is "no cap".
+_page = (Path(__file__).resolve().parent.parent / "core" / "templates" / "index.html").read_text(encoding="utf-8")
+_js = (Path(__file__).resolve().parent.parent / "core" / "static" / "athena.js").read_text(encoding="utf-8")
+check("the limits have no tick boxes; the slider's top step means no cap",
+      "limit-on" not in _page and "limit-on" not in _js and "isCapped(row) ? value : null" in _js)
+
+# A recommended GPU memory lands on the slider's half-gigabyte step.
+_real_hw7, _real_writer7, _real_floors7 = _rl.hardware, _webapp._ultra_writer, _webapp._mode_floors
+_rl.hardware = lambda: {"cpu_threads": 16, "ram_gb": 15.3, "vram_gb": 8.0, "gpu": "Test"}
+_webapp._ultra_writer = lambda: None
+try:
+    _caps7 = _webapp._applied_limits({"m": {"threads": 4, "num_gpu": 46, "vram_gb": 7.37}},
+                                     _rl.minimums(_rl.hardware(), []), mode="probe")
+finally:
+    _rl.hardware, _webapp._ultra_writer = _real_hw7, _real_writer7
+check("a recommended GPU memory is rounded up to a step the slider can show",
+      _caps7.get("vram_gb") == 7.5, f"got: {_caps7}")
+
+# Modes measured as a whole.
+_mode_entries = [
+    {"stage": "threads", "value": 16, "write_tps": 17.5},
+    {"stage": "threads", "value": 8, "write_tps": 21.0},
+    {"stage": "threads", "value": 4, "write_tps": 20.9},
+    {"stage": "gpu", "value": "ollama", "write_tps": 10.8},
+    {"stage": "gpu", "value": "default", "write_tps": 21.0},
+    {"stage": "gpu", "value": 45, "write_tps": 19.8},
+    {"stage": "gpu", "value": 46, "write_tps": 21.1},
+    {"stage": "gpu", "value": 47, "write_tps": 22.6},
+    {"stage": "gpu", "value": 48, "write_tps": 19.1},
+    {"stage": "cores", "value": None, "write_tps": 22.6},
+    {"stage": "cores", "value": 12, "write_tps": 22.7},
+    {"stage": "cores", "value": 4, "write_tps": 21.8},
+    {"stage": "ram", "value": None, "write_tps": 21.7},
+    {"stage": "ram", "value": 4.0, "write_tps": 21.8},
+]
+_mode_rec = _bench.recommend_mode(_mode_entries, _gemma12)
+check("a mode gets the fewest threads, cores and RAM at full speed, and layers one below the overflow",
+      _mode_rec["threads"] == 4 and _mode_rec["gpu_layers"] == 46 and _mode_rec["cores"] == 4
+      and _mode_rec["ram_gb"] == 4.0 and _mode_rec["vram_gb"] == round(_rl.gpu_need_gb(_gemma12, 46), 2),
+      f"got: {_mode_rec}")
+check("a mode keeps Ollama's own split when forcing layers is slower",
+      "gpu_layers" not in _bench.recommend_mode(
+          [e for e in _mode_entries if e["stage"] == "threads"]
+          + [{"stage": "gpu", "value": "ollama", "write_tps": 29.0},
+             {"stage": "gpu", "value": 16, "write_tps": 17.0}], _gemma12))
+
+# Applied per mode: Balanced and Max share a model but keep their own settings.
+_tune_dir8 = Path(_btf.mkdtemp())
+_real_tfile8, _real_hw8 = _tuning.TUNING_FILE, _rl.hardware
+_rl.hardware = lambda: {"cpu_threads": 16, "ram_gb": 15.3, "vram_gb": 8.0, "gpu": "Test"}
+_tuning.TUNING_FILE = _tune_dir8 / "tuning.json"
+_tuning._cache = None
+try:
+    _tuning.save({"gpt-oss:20b": {"threads": 6}}, modes={
+        "balanced": {"models": ["gemma3:12b"], "threads": 4, "gpu_layers": {"gemma3:12b": 46}},
+        "max": {"models": ["gemma3:12b"], "threads": 6, "gpu_layers": {"gemma3:12b": 45}},
+    })
+    _tuning.set_active_mode("balanced")
+    _in_balanced = _tuning.for_model("gemma3:12b")
+    _tuning.set_active_mode("max")
+    _in_max = _tuning.for_model("gemma3:12b")
+    _ultra = _tuning.for_model("gpt-oss:20b")
+    _tuning.OVERRIDE = {"gemma3:12b": {"num_gpu": 40}}
+    _forced = _tuning.for_model("gemma3:12b")
+    _tuning.OVERRIDE = None
+    check("each mode's settings apply to its own models",
+          _in_balanced == {"threads": 4, "num_gpu": 46} and _in_max == {"threads": 6, "num_gpu": 45}
+          and _ultra == {"threads": 6}, f"got: {_in_balanced} / {_in_max} / {_ultra}")
+    check("while benchmarking, only the settings being measured apply",
+          _forced == {"num_gpu": 40})
+    check("a mode's slider values come from its own measurement",
+          _webapp._mode_caps({"threads": 4, "vram_gb": 7.37, "cores": 4, "ram_gb": 4.0},
+                             {"cpu_threads": 4, "vram_gb": 5.0, "cpu_cores": 4, "ram_gb": 4.0})
+          == {"cpu_threads": 4, "vram_gb": 7.5, "cpu_cores": 4, "ram_gb": 4.0})
+finally:
+    _tuning.set_active_mode(None)
+    _tuning.OVERRIDE = None
+    _tuning.TUNING_FILE, _rl.hardware = _real_tfile8, _real_hw8
+    _tuning._cache = None
+    _shutil.rmtree(_tune_dir8, ignore_errors=True)
+
 # The sliders follow the mode: only its own models count.
 _MODES_REAL = dict(_webapp.MODES)
 _webapp.MODES.clear()
@@ -6036,20 +6121,24 @@ _webapp._model_layout = lambda name: None
 try:
     _rl._current = None
     _rl.save({**_rl.DEFAULTS, "cpu_threads": 16})
-    _bench.RESULTS_FILE.write_text(_bjson.dumps({"models": {
-        "small": {"kind": "ollama", "configs": [], "recommended": {"threads": 4}},
-        "big": {"kind": "ollama", "configs": [], "recommended": {"threads": 6, "cores": 6}},
+    _bench.RESULTS_FILE.write_text(_bjson.dumps({"modes": {
+        "probe-light": {"kind": "mode", "main": "small", "models": ["small"], "configs": [],
+                        "recommended": {"threads": 4}},
+        "probe-heavy": {"kind": "mode", "main": "big", "models": ["big"], "configs": [],
+                        "recommended": {"threads": 8, "cores": 8}},
+    }, "models": {
         "Writer": {"kind": "llama.cpp", "configs": [], "recommended": {"threads": 8, "cores": 8}},
     }}))
     _floors6 = _rl.minimums(_rl.hardware(), [])
-    _light = _webapp._applied_limits(_webapp._recommended(), _floors6, "probe-light")
-    _heavy = _webapp._applied_limits(_webapp._recommended(), _floors6, "probe-heavy")
-    check("each mode's threads slider counts only that mode's models",
+    _light = _webapp._applied_limits(_webapp._recommendation(), _floors6, "probe-light")
+    _heavy = _webapp._applied_limits(_webapp._recommendation(), _floors6, "probe-heavy")
+    check("each mode's sliders come from that mode's own measurement",
           _light == {"cpu_threads": 4} and _heavy["cpu_threads"] == 8
           and _heavy["cpu_cores"] == 8, f"got: {_light} / {_heavy}")
 
     # Applied in the light mode, then switched to the heavy one and back.
-    _tuning.save(_webapp._recommended(), previous_limits={"cpu_threads": 16})
+    _rec6 = _webapp._recommendation()
+    _tuning.save(_rec6["models"], previous_limits={"cpu_threads": 16}, modes=_rec6["modes"])
     _rl.save({**_rl.DEFAULTS, "cpu_threads": 4})
     _webapp._follow_mode("probe-light", "probe-heavy")
     _in_heavy = _rl.load()

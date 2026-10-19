@@ -7,6 +7,7 @@ bound to 127.0.0.1, not exposed on the network.
 """
 
 import base64
+import math
 import subprocess
 import copy
 import re
@@ -47,6 +48,8 @@ for _stream in (sys.stdout, sys.stderr):
 
 print("Loading model...")
 agent = Agent()
+# The mode decides which applied benchmark settings its models use.
+tuning.set_active_mode(getattr(agent, "mode", None))
 
 # Name the model from the constant rather than a literal, so the
 # startup line can't quietly claim the wrong model after a swap.
@@ -510,20 +513,48 @@ def _ultra_writer():
 
 
 def _recommended() -> dict:
-    """{model: recommended settings} from the last benchmark."""
+    """{model: recommended settings} from the last benchmark: Ultra's
+    writer only. Models measured on their own by earlier versions are
+    ignored; how a model runs alone says little about an answer."""
 
     results = benchmark.load_results().get("models") or {}
     return {
         name: data["recommended"]
         for name, data in results.items()
-        if isinstance(data, dict) and data.get("recommended")
+        if isinstance(data, dict) and data.get("recommended") and data.get("kind") == "llama.cpp"
     }
 
 
+def _recommendation() -> dict:
+    """Everything the last benchmark recommends, in the shape tuning
+    stores: per-model settings (Ultra) and per-mode settings."""
+
+    modes = {}
+    for mode, data in (benchmark.load_results().get("modes") or {}).items():
+        rec = (data or {}).get("recommended") or {}
+        if not rec:
+            continue
+        modes[mode] = {
+            "models": list(data.get("models") or []),
+            "threads": rec.get("threads"),
+            "gpu_layers": ({data["main"]: rec["gpu_layers"]}
+                           if rec.get("gpu_layers") is not None and data.get("main") else {}),
+            "vram_gb": rec.get("vram_gb"),
+            "cores": rec.get("cores"),
+            "ram_gb": rec.get("ram_gb"),
+        }
+    return {"models": _recommended(), "modes": modes}
+
+
+def _main_model(mode) -> str:
+    return (MODES.get(mode) or {}).get("response")
+
+
 def _benchmark_report() -> dict:
-    recommended = _recommended()
+    recommendation = _recommendation()
+    found = bool(recommendation["models"] or recommendation["modes"])
     try:
-        slider_values = _applied_limits(recommended, _mode_floors()) if recommended else {}
+        slider_values = _applied_limits(recommendation, _mode_floors()) if found else {}
     except Exception as error:
         print(f"[BENCHMARK] could not work out the slider values: {error}")
         slider_values = {}
@@ -532,10 +563,10 @@ def _benchmark_report() -> dict:
         "ok": True,
         **benchmark.RUNNER.state,
         "results": benchmark.load_results(),
-        "applied": tuning.load(),
+        "applied": tuning.load_all(),
         # The panel shows Undo only while both of these are in use:
-        # every model's settings, and these slider values.
-        "tuning_matches": bool(recommended) and tuning.load() == recommended,
+        # every mode's and model's settings, and these slider values.
+        "tuning_matches": found and tuning.load_all() == recommendation,
         "recommended_limits": slider_values,
         "writer": (_ultra_writer() or {}).get("label"),
         "models": _benchmark_models(),
@@ -558,7 +589,9 @@ def get_benchmark():
 
 @app.post("/benchmark")
 def start_benchmark(request: BenchmarkRequest):
-    """Measure every mode's models (and optionally Ultra's writer).
+    """Measure Fast, Balanced and Max through Athena, and optionally
+    Ultra's writer. Ultra's answers take too long to measure step by
+    step, so nothing else of Ultra is measured.
 
     Holds the turn lock for the whole run: a reply running at the same
     time would compete for the GPU and spoil both.
@@ -590,15 +623,42 @@ def start_benchmark(request: BenchmarkRequest):
         if composer is not None:
             composer.stop()
 
+    import models.ollama_model as ollama_model
+    from services.conversation_store import ConversationStore
+
+    # A separate Athena per mode, with a throwaway conversation store, so
+    # the benchmark's answers never reach the user's conversation.
+    mode_env = {
+        "make_agent": lambda mode: Agent(mode, store=ConversationStore(
+            Path(tempfile.mkdtemp(prefix="athena-bench-")))),
+        "main_model": _main_model,
+        "models": _mode_models,
+        "profile": lambda model: _gpu_profile(model) or _model_layout(model),
+        "floors": _mode_floors,
+        "start_turn": PROGRESS.start_turn,
+        "set_auto_layers": lambda on: setattr(ollama_model, "AUTO_GPU_LAYERS", on),
+        "on_fresh": lambda: ollama_model._AVAILABLE.update(at=0.0),
+        "observers": ollama_model.CALL_OBSERVERS,
+        "labels": {name: config["label"] for name, config in MODES.items()},
+    }
+    modes = [m for m in ("fast", "balanced", "max") if m in MODES]
+
+    def release():
+        # The benchmark's own Athenas set the active mode as they ran.
+        tuning.set_active_mode(getattr(agent, "mode", None))
+        _TURN.release()
+
     started = benchmark.RUNNER.start(
-        models=_benchmark_models(),
+        models=[],
+        modes=modes,
+        mode_env=mode_env,
         hardware=resource_limits.hardware(),
         include_writer=request.include_writer,
         writer=_ultra_writer(),
         ollama_client=Client(timeout=900),
         base_options=base_options,
         before_writer=before_writer,
-        release=_TURN.release,
+        release=release,
         layout=lambda model: _gpu_profile(model) or _model_layout(model),
     )
 
@@ -616,6 +676,37 @@ def stop_benchmark():
 
 
 def _applied_limits(recommended: dict, floors: dict, mode=None) -> dict:
+    # Either a full recommendation ({"models", "modes"}) or models alone.
+    if not ("models" in recommended and "modes" in recommended):
+        recommended = {"models": recommended, "modes": {}}
+
+    mode = mode or getattr(agent, "mode", None)
+    entry = recommended["modes"].get(mode)
+    if entry:
+        return _mode_caps(entry, floors)
+    return _model_caps(recommended["models"], floors, mode)
+
+
+def _mode_caps(entry: dict, floors: dict) -> dict:
+    """Slider values for a mode measured as a whole."""
+
+    hw = resource_limits.hardware()
+    caps = {}
+    if entry.get("threads"):
+        caps["cpu_threads"] = max(entry["threads"], floors["cpu_threads"])
+    if entry.get("vram_gb") and hw.get("vram_gb"):
+        # Up to the slider's half-gigabyte step; the whole card is no cap.
+        vram = math.ceil(entry["vram_gb"] * 2) / 2
+        if vram < hw["vram_gb"]:
+            caps["vram_gb"] = max(vram, floors["vram_gb"])
+    if entry.get("cores"):
+        caps["cpu_cores"] = max(entry["cores"], caps.get("cpu_threads", 0), floors["cpu_cores"])
+    if entry.get("ram_gb"):
+        caps["ram_gb"] = max(entry["ram_gb"], floors["ram_gb"])
+    return caps
+
+
+def _model_caps(recommended: dict, floors: dict, mode=None) -> dict:
     """Slider values that match the applied settings for a mode (the
     current one by default).
 
@@ -647,6 +738,9 @@ def _applied_limits(recommended: dict, floors: dict, mode=None) -> dict:
         caps["cpu_threads"] = max(max(threads), floors["cpu_threads"])
 
     vram = most([rec.get("vram_gb") for rec in ollama.values()])
+    if vram is not None:
+        # Up to the slider's half-gigabyte step, so the slider can show it.
+        vram = math.ceil(vram * 2) / 2
     if vram is not None and hw.get("vram_gb") and vram < hw["vram_gb"]:
         caps["vram_gb"] = max(vram, floors["vram_gb"])
 
@@ -672,8 +766,8 @@ def _follow_mode(old: str, new: str):
     load with their own settings.
     """
 
-    recommended = _recommended()
-    if not recommended or tuning.load() != recommended:
+    recommended = _recommendation()
+    if not (recommended["models"] or recommended["modes"]) or tuning.load_all() != recommended:
         return
 
     current = resource_limits.load()
@@ -696,7 +790,7 @@ def _follow_mode(old: str, new: str):
     except ValueError as error:
         print(f"[BENCHMARK] could not move the sliders for {new}: {error}")
         return
-    tuning.save(recommended, previous_limits=previous)
+    tuning.save(recommended["models"], previous_limits=previous, modes=recommended["modes"])
 
 
 @app.post("/benchmark/apply")
@@ -713,17 +807,17 @@ def apply_benchmark(request: ApplyRequest):
             print(f"[BENCHMARK] ignoring the panel's limits: {error}")
 
     # Only the sliders Apply moved, as they were before the first Apply.
-    previous = tuning.previous_limits() if tuning.load() else None
+    previous = tuning.previous_limits() if (tuning.load() or tuning.load_modes()) else None
     previous = {k: v for k, v in (previous or {}).items() if k in _APPLIED_SLIDERS}
 
     before = _effective_options()
 
     if request.apply:
-        recommended = _recommended()
+        recommended = _recommendation()
         caps = _applied_limits(recommended, floors)
         # Applying again keeps the values from before the first Apply.
         previous = {**{k: current[k] for k in caps}, **previous}
-        tuning.save(recommended, previous_limits=previous)
+        tuning.save(recommended["models"], previous_limits=previous, modes=recommended["modes"])
         target = {**current, **caps}
     else:
         tuning.clear()
@@ -755,6 +849,11 @@ def set_limits(request: LimitsRequest):
     cap is also applied at once to a writer that is running, which is
     the case where the user most wants their memory back.
     """
+
+    # The benchmark sets its own caps for each step; a save now would
+    # change the step being measured and be overwritten when it ends.
+    if benchmark.RUNNER.running:
+        return {"ok": False, "error": "Wait for the benchmark to finish."}
 
     before = _effective_options()
 
@@ -903,6 +1002,7 @@ def set_mode(request: ModeRequest):
 
         try:
             agent.set_mode(wanted)
+            tuning.set_active_mode(getattr(agent, "mode", None))
 
         except ModelResourceError as error:
             print(f"[ERROR] mode switch failed: {error}")
