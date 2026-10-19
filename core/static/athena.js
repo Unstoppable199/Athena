@@ -761,7 +761,6 @@
 
   function renderLimits(data) {
     const hw = data.hardware || {};
-    hwVram = hw.vram_gb || null;
     const limits = data.limits || {};
     const ceilings = limitCeilings(hw);
 
@@ -847,26 +846,6 @@
   const benchWriterRow = document.getElementById("bench-writer-row");
   const recoThreads = document.getElementById("reco-threads");
   const recoGpu = document.getElementById("reco-gpu");
-  const recoCores = document.getElementById("reco-cores");
-  const recoRam = document.getElementById("reco-ram");
-  let hwVram = null;
-
-  /* A mode's settings in words, used for its row and inside the tips so
-     both always say the same thing. GPU memory is shown as the slider
-     will read it after Apply: the next half-gigabyte, at most the card. */
-  function modeSettingTexts(rec) {
-    const gb = (v) => {
-      const step = Math.ceil(v * 2) / 2;
-      return hwVram ? Math.min(step, hwVram) : step;
-    };
-    const layers = rec.gpu_layers !== undefined && rec.gpu_layers !== null;
-    return {
-      threads: rec.threads ? rec.threads + " threads" : null,
-      gpu: layers ? rec.gpu_layers + " GPU layers" + (rec.vram_gb ? " (" + gb(rec.vram_gb) + " GB)" : "") : null,
-      cores: rec.cores ? rec.cores + " cores" : null,
-      ram: rec.ram_gb ? rec.ram_gb + " GB RAM" : null,
-    };
-  }
   let benchPoll = null;
   let benchRunning = false;
 
@@ -965,7 +944,7 @@
         const parts = [];
         let speed = null;
         if (modeRec(mode)) {
-          parts.push(Object.values(modeSettingTexts(modeRec(mode))).filter(Boolean).join(", "));
+          parts.push(short(modeRec(mode)));
           speed = modeRec(mode).write_tps ?? null;
         } else if (mode.writer && models[mode.writer]) {
           parts.push("writer: " + short(settingsOf(mode.writer)));
@@ -986,27 +965,27 @@
       }
     }
 
-    /* Inside the tips: the same words as the rows, grouped by setting.
-       "Fast, Balanced, Max: 4 threads" when modes agree. */
-    const groups = { threads: {}, gpu: {}, cores: {}, ram: {} };
+    /* Inside the tips: the same findings, by mode. */
+    const prefix = "Best: ";
+    const byThreads = {};
+    const gpuLayers = [];
     for (const mode of modes) {
       const rec = modeRec(mode);
       if (!rec) continue;
-      const texts = modeSettingTexts(rec);
-      for (const key of Object.keys(groups)) {
-        if (texts[key]) (groups[key][texts[key]] = groups[key][texts[key]] || []).push(mode.label);
+      if (rec.threads) (byThreads[rec.threads] = byThreads[rec.threads] || []).push(mode.label);
+      if (rec.gpu_layers !== undefined && rec.gpu_layers !== null) {
+        gpuLayers.push(mode.label + " " + rec.gpu_layers + " layers" + (rec.vram_gb ? " (" + rec.vram_gb + " GB)" : ""));
+      } else if (rec.vram_gb) {
+        gpuLayers.push(mode.label + " " + rec.vram_gb + " GB");
+      } else if (rec.num_gpu !== undefined && rec.num_gpu !== null) {
+        gpuLayers.push(mode.label + " " + rec.num_gpu + " layers");
       }
     }
-    const tipText = (key) => {
-      const entries = Object.entries(groups[key]);
-      return entries.length
-        ? "Best: " + entries.map(([text, labels]) => labels.join(", ") + ": " + text).join("; ")
-        : "";
-    };
-    recoThreads.textContent = tipText("threads");
-    recoGpu.textContent = tipText("gpu");
-    recoCores.textContent = tipText("cores");
-    recoRam.textContent = tipText("ram");
+    const threadGroups = Object.keys(byThreads).sort((a, b) => a - b)
+      .map((n) => n + " (" + byThreads[n].join(", ") + ")");
+
+    recoThreads.textContent = threadGroups.length ? prefix + threadGroups.join("; ") : "";
+    recoGpu.textContent = gpuLayers.length ? prefix + gpuLayers.join("; ") : "";
 
     benchApply.hidden = names.length === 0 || benchRunning;
 
