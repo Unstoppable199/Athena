@@ -159,7 +159,10 @@ model to be re-read from the SSD.
 ## Requirements
 
 - Windows 10 or 11 (the primary tested platform)
-- Python 3.11 or newer; development currently uses Python 3.14
+- Python 3.11 or newer; developed and tested on Python 3.15. On 3.15, `brotli`
+  (pulled in by web search) has no prebuilt Windows wheel yet, so pip compiles
+  it: install the Visual Studio Build Tools with "Desktop development with
+  C++" first, or use Python 3.14.
 - [Ollama](https://ollama.com/) running locally
 - Approximately 8 GB VRAM for the supplied model configuration; Balanced and
   Max may partially offload `gemma3:12b` to system memory on an 8 GB GPU
@@ -170,7 +173,7 @@ model to be re-read from the SSD.
 Clone the repository, then from PowerShell:
 
 ```powershell
-py -3.14 -m venv .venv
+py -3.15 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -r requirements.txt

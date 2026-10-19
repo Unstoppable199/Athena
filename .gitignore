@@ -7,7 +7,7 @@ wheels/
 *.egg-info
 
 # Virtual environments
-.venv
+.venv*/
 
 # Secrets and local tool settings
 .env*

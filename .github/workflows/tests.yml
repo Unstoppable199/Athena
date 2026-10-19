@@ -10,7 +10,15 @@ permissions:
 jobs:
   deterministic-regressions:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.15 is the development version. 3.14 stays covered because
+        # brotli (pulled in by web search) has no 3.15 wheel yet and is
+        # compiled from source there.
+        python-version: ["3.14", "3.15"]
 
     steps:
       - name: Check out repository
@@ -19,7 +27,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.14"
+          python-version: ${{ matrix.python-version }}
           cache: pip
 
       - name: Install dependencies
@@ -27,8 +35,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
+      # Invalid escape sequences are warnings today and errors in a future
+      # Python; treated as errors here so none slip in.
       - name: Compile Python
-        run: python -m compileall -q core models services main.py
+        run: python -W error::SyntaxWarning -m compileall -q -f core models services tests main.py config.py
+
+      - name: Static checks
+        run: python -m pyflakes main.py config.py core models services tests
 
       - name: Check JavaScript syntax
         run: node --check core/static/athena.js

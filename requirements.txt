@@ -1,4 +1,4 @@
-# Runtime dependencies tested with Python 3.14 on Windows.
+# Runtime dependencies tested with Python 3.15 on Windows.
 beautifulsoup4==4.15.0
 ddgs==9.14.4
 fastapi==0.139.0
