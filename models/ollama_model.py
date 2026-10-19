@@ -357,7 +357,7 @@ class OllamaModel(BaseModel):
         """One turn of a native tool-calling conversation.
 
         Returns the assistant message as a plain dict with "content"
-        and "tool_calls" (a list of {"name", "arguments"}). Only Deep
+        and "tool_calls" (a list of {"name", "arguments"}). Only Ultra
         mode's gatherer uses this; the other modes plan with a JSON
         schema instead, which suits small models better.
         """

@@ -302,7 +302,7 @@ def modes():
                 "name": name,
                 "label": config["label"],
                 "blurb": config["blurb"],
-                # Deep mode's answers come from its composer, not the
+                # Ultra mode's answers come from its composer, not the
                 # Ollama gatherer that fills the response slot.
                 "model": config.get("composer") or config["response"],
             }

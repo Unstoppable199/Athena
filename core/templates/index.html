@@ -613,6 +613,13 @@
     text-overflow: ellipsis;
   }
 
+  /* A notice says more than "Conversation deleted", so it wraps. */
+  #toast.notice #toast-text {
+    white-space: normal;
+    max-width: 560px;    /* SIZE: width of a notice's text */
+    line-height: 1.45;
+  }
+
   #toast-undo {
     font-family: var(--font-mono);
     font-size: 17px;     /* SIZE: the Undo button */
@@ -1724,7 +1731,7 @@
         <span class="limit-value"></span>
       </div>
       <p class="limit-tip" id="tip-cores" hidden>
-        Keeps Deep mode's writer on this many cores, leaving the rest free
+        Keeps Ultra mode's writer on this many cores, leaving the rest free
         for the rest of your PC.
       </p>
 
@@ -1738,7 +1745,7 @@
         <span class="limit-value"></span>
       </div>
       <p class="limit-tip" id="tip-ram" hidden>
-        The most RAM Deep mode's writer may hold. With less, more of the model
+        The most RAM Ultra mode's writer may hold. With less, more of the model
         is re-read from the SSD, which is slower. Takes effect immediately,
         even mid-answer. Ollama models can't be capped; they always need
         their full size.
@@ -1752,7 +1759,7 @@
                 aria-expanded="false" aria-label="About low priority">i</button>
       </div>
       <p class="limit-tip" id="tip-priority" hidden>
-        Deep mode's writer lets your other apps go first, so the PC stays
+        Ultra mode's writer lets your other apps go first, so the PC stays
         responsive. Answers slow down while you're using other apps.
       </p>
 
@@ -1762,7 +1769,7 @@
                 aria-expanded="false" aria-label="About how the work is split">i</button>
       </div>
       <p class="limit-tip" id="tip-split" hidden>
-        Always on, because it's the fastest setup. While Deep mode writes,
+        Always on, because it's the fastest setup. While Ultra mode writes,
         the GPU computes attention from its memory and the CPU computes the
         experts from RAM; only small results pass between them. While it
         reads the prompt, expert weights are streamed to the GPU, which is

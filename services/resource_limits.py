@@ -284,7 +284,7 @@ def llama_server_args(limits: dict, base_args: str = "", hw: dict = None,
 
             if re.search(r"(^|\s)(-ngl|--n-gpu-layers|--gpu-layers)\b", base_args or ""):
                 notes.append(
-                    "ATHENA_DEEP_SERVER_ARGS pins -ngl, so --fit cannot lower "
+                    "ATHENA_ULTRA_SERVER_ARGS pins -ngl, so --fit cannot lower "
                     "it to honour the GPU cap."
                 )
 

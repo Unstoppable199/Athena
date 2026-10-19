@@ -77,9 +77,9 @@ for the complete runtime flow.
 Only the models needed by the selected mode are kept resident. Model names can
 be overridden in `.env`.
 
-### Deep mode (experimental)
+### Ultra mode (experimental)
 
-Deep mode removes the hand-built router and planner. Instead it splits the
+Ultra mode removes the hand-built router and planner. Instead it splits the
 work between two models of very different sizes:
 
 1. **A gatherer** (`gpt-oss:20b` in Ollama) is given Athena's capabilities as
@@ -89,7 +89,7 @@ work between two models of very different sizes:
    model) reads what was gathered and writes the answer. If something
    essential is missing, it writes the gatherer an instruction describing
    exactly what it needs. The gatherer goes back out and the writer tries
-   again, up to `ATHENA_DEEP_MORE_ROUNDS` times.
+   again, up to `ATHENA_ULTRA_MORE_ROUNDS` times.
 
 The writer is far larger than the RAM in a typical PC. llama.cpp
 memory-maps the model, so expert weights are paged in from the SSD as each
@@ -110,11 +110,11 @@ Setup:
 2. Download a Windows CUDA build of llama.cpp (`llama-server.exe`) from
    [its releases](https://github.com/ggml-org/llama.cpp/releases).
 3. Download the Qwen3-235B-A22B `Q4_K_M` GGUF shards (about 142 GB) to an SSD.
-4. In `.env`, set `ATHENA_DEEP_SERVER_EXE` and `ATHENA_DEEP_MODEL_PATH` (the
-   first shard). Deep then appears in the mode picker.
+4. In `.env`, set `ATHENA_ULTRA_SERVER_EXE` and `ATHENA_ULTRA_MODEL_PATH` (the
+   first shard). Ultra then appears in the mode picker.
 
-`tests/deep_benchmark.py` runs the same questions through Balanced and Deep
-and writes a comparison table to `workspace/deep_benchmark.md`.
+`tests/ultra_benchmark.py` runs the same questions through Balanced and Ultra
+and writes a comparison table to `workspace/ultra_benchmark.md`.
 
 ### Resource limits
 
@@ -122,7 +122,7 @@ The **Limits** button in the header caps how much of the machine Athena's
 models may use. Caps are saved to `workspace/resource_limits.json` and apply
 the next time a model loads.
 
-| Cap | Deep writer (llama.cpp) | Ollama models |
+| Cap | Ultra writer (llama.cpp) | Ollama models |
 | --- | --- | --- |
 | GPU memory | `--fit` with a margin that leaves the rest of the free VRAM unused | `num_gpu`, the number of layers kept in VRAM |
 | CPU threads | `-t` / `-tb` | `num_thread` |
@@ -219,11 +219,11 @@ Copy `.env.example` to `.env`. Available settings:
 | `ATHENA_EMBED_MODEL` | `nomic-embed-text` | Semantic-search embedding model |
 | `ATHENA_MAX_FILE_SIZE` | `10485760` | Maximum readable file size in bytes |
 | `TESSERACT_CMD` | auto-detected | Full OCR executable path |
-| `ATHENA_DEEP_MODEL_PATH` | unset | First GGUF shard of Deep mode's writer; Deep is hidden while unset |
-| `ATHENA_DEEP_SERVER_EXE` | `llama-server` | llama.cpp server executable |
-| `ATHENA_DEEP_GATHER_MODEL` | `gpt-oss:20b` | Deep mode's tool-calling gatherer |
-| `ATHENA_DEEP_SERVER_ARGS` | see `.env.example` | GPU offload, context and batch flags for llama.cpp |
-| `ATHENA_DEEP_MORE_ROUNDS` | `2` | Times the writer may send the gatherer back for more |
+| `ATHENA_ULTRA_MODEL_PATH` | unset | First GGUF shard of Ultra mode's writer; Ultra is hidden while unset |
+| `ATHENA_ULTRA_SERVER_EXE` | `llama-server` | llama.cpp server executable |
+| `ATHENA_ULTRA_GATHER_MODEL` | `gpt-oss:20b` | Ultra mode's tool-calling gatherer |
+| `ATHENA_ULTRA_SERVER_ARGS` | see `.env.example` | GPU offload, context and batch flags for llama.cpp |
+| `ATHENA_ULTRA_MORE_ROUNDS` | `2` | Times the writer may send the gatherer back for more |
 
 Keep `ATHENA_HOST=127.0.0.1`. Athena has no authentication and is not designed
 to be exposed to a LAN or the public internet.

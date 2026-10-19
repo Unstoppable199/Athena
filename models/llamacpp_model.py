@@ -1,5 +1,5 @@
 """
-llama.cpp server wrapper for Deep mode's writer.
+llama.cpp server wrapper for Ultra mode's writer.
 
 The writer is a model far larger than this machine's memory. Ollama
 refuses to load something that size, but llama.cpp memory-maps the GGUF
@@ -19,12 +19,12 @@ import time
 import requests
 
 from config import (
-    DEEP_MODEL_LABEL,
-    DEEP_MODEL_PATH,
-    DEEP_SERVER_ARGS,
-    DEEP_SERVER_EXE,
-    DEEP_SERVER_PORT,
-    DEEP_TIMEOUT_SECONDS,
+    ULTRA_MODEL_LABEL,
+    ULTRA_MODEL_PATH,
+    ULTRA_SERVER_ARGS,
+    ULTRA_SERVER_EXE,
+    ULTRA_SERVER_PORT,
+    ULTRA_TIMEOUT_SECONDS,
     RESPONSE_MAX_TOKENS,
     WORKSPACE_DIR,
 )
@@ -46,12 +46,12 @@ class LlamaCppModel(BaseModel):
 
     def __init__(
         self,
-        model_path=DEEP_MODEL_PATH,
-        label=DEEP_MODEL_LABEL,
-        exe=DEEP_SERVER_EXE,
-        port=DEEP_SERVER_PORT,
-        extra_args=DEEP_SERVER_ARGS,
-        timeout=DEEP_TIMEOUT_SECONDS,
+        model_path=ULTRA_MODEL_PATH,
+        label=ULTRA_MODEL_LABEL,
+        exe=ULTRA_SERVER_EXE,
+        port=ULTRA_SERVER_PORT,
+        extra_args=ULTRA_SERVER_ARGS,
+        timeout=ULTRA_TIMEOUT_SECONDS,
     ):
         self.model_path = model_path
         self.label = label
@@ -300,7 +300,7 @@ class LlamaCppModel(BaseModel):
         return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
 
     def chat(self, state, message, system_prompt=None, **_):
-        """Single-turn chat; Deep mode only ever calls complete()."""
+        """Single-turn chat; Ultra mode only ever calls complete()."""
 
         answer = self.complete(system_prompt or "", message)
 

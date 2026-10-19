@@ -17,9 +17,9 @@ import copy
 from config import (
     BALANCED_MODEL,
     CODE_REPAIR_ATTEMPTS,
-    DEEP_GATHER_MODEL,
-    DEEP_MODEL_LABEL,
-    DEEP_MODEL_PATH,
+    ULTRA_GATHER_MODEL,
+    ULTRA_MODEL_LABEL,
+    ULTRA_MODEL_PATH,
     FAST_MODEL,
     FAST_VISION_MODEL,
     RESPONSE_MAX_TOKENS,
@@ -59,9 +59,9 @@ from core.image_prompt import IMAGE_SYSTEM_PROMPT
 from models.ollama_model import OllamaModel
 from models.llamacpp_model import LlamaCppModel
 
-# Imported as a module: deep_mode reads this module's helpers at call
+# Imported as a module: ultra_mode reads this module's helpers at call
 # time, so the two can import each other safely.
-from core import deep_mode
+from core import ultra_mode
 
 DEFAULT_BUDGET = 250
 DETAIL_BUDGET = 900
@@ -200,22 +200,22 @@ working means showing the working that actually happened.
     },
 }
 
-# Deep mode exists only on machines that have the giant model on disk.
+# Ultra mode exists only on machines that have the giant model on disk.
 # Every role that talks to Ollama uses the gatherer, so incidental calls
 # (summaries, typo repair) stay quick; "composer" names the llama.cpp
-# model that writes the answers. See core/deep_mode.py.
-if DEEP_MODEL_PATH:
-    MODES["deep"] = {
-        "label": "Deep",
+# model that writes the answers. See core/ultra_mode.py.
+if ULTRA_MODEL_PATH:
+    MODES["ultra"] = {
+        "label": "Ultra",
         "blurb": (
             "A 20B model gathers the evidence, then a 235B model writes "
             "the answer. Can take an hour or more."
         ),
-        "planner": DEEP_GATHER_MODEL,
-        "response": DEEP_GATHER_MODEL,
+        "planner": ULTRA_GATHER_MODEL,
+        "response": ULTRA_GATHER_MODEL,
         "vision": FAST_VISION_MODEL,
-        "code": DEEP_GATHER_MODEL,
-        "composer": DEEP_MODEL_LABEL,
+        "code": ULTRA_GATHER_MODEL,
+        "composer": ULTRA_MODEL_LABEL,
         "style": None,
         "min_sources": 2,
     }
@@ -3684,7 +3684,7 @@ ANSWER
             route = "capability"
 
         elif getattr(self, "composer_model", None) is not None:
-            # Deep mode has no router: its gatherer decides for itself
+            # Ultra mode has no router: its gatherer decides for itself
             # whether anything needs looking up, and the writer answers
             # directly when it does not.
             route = "capability"
@@ -3987,16 +3987,16 @@ Return only the answer.""",
         )
 
         if getattr(self, "composer_model", None) is not None:
-            # Deep mode: the gatherer replaces the planner loop, building
+            # Ultra mode: the gatherer replaces the planner loop, building
             # on any step Step 0 already forced. Nothing gathered means
             # the question needs no evidence.
-            deep_mode.gather(
+            ultra_mode.gather(
                 self, grounding_request, steps, results, executed, seen,
             )
             remaining_steps = 0
 
             if not steps:
-                return deep_mode.answer_directly(self, message)
+                return ultra_mode.answer_directly(self, message)
 
         for _ in range(remaining_steps):
 
@@ -4440,7 +4440,7 @@ Return only the answer.""",
         # Formatting it in code saves a model call and prevents a model
         # from dropping conditions, changing a number, or replying with
         # Python's bare True/False representation.
-        # Skipped in Deep mode, where the point is that the large model
+        # Skipped in Ultra mode, where the point is that the large model
         # writes every answer.
         if len(steps) == 1 and len(results) == 1 and getattr(self, "composer_model", None) is None:
             direct_answer = _structured_result_answer(
@@ -4485,7 +4485,7 @@ Return only the answer.""",
             (
                 raw_response, prompt, plan, steps, results,
                 sentence_map, sentence_origin,
-            ) = deep_mode.compose(
+            ) = ultra_mode.compose(
                 self, grounding_request, steps, results, executed, seen,
             )
 

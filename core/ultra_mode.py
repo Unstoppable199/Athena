@@ -1,8 +1,8 @@
 """
-Deep mode: a gatherer model collects evidence, a giant model writes.
+Ultra mode: a gatherer model collects evidence, a giant model writes.
 
 The other modes lean on a hand-built router and planner because small
-models cannot be trusted to decide for themselves. Deep mode removes
+models cannot be trusted to decide for themselves. Ultra mode removes
 that scaffolding. A mid-size model (gpt-oss:20b by default) is given
 Athena's capabilities as native tools and one instruction: decide what,
 if anything, the question needs, and fetch it. A very large model
@@ -25,7 +25,7 @@ import json
 import subprocess
 
 import core.agent as _agent
-from config import DEEP_GATHER_STEPS, DEEP_MORE_ROUNDS, RESPONSE_MAX_TOKENS
+from config import ULTRA_GATHER_STEPS, ULTRA_MORE_ROUNDS, RESPONSE_MAX_TOKENS
 from core.capabilities import CAPABILITIES
 from core.chat_prompt import CHAT_SYSTEM_PROMPT
 from core.grounded_prompt import GROUNDED_SCHEMA
@@ -132,11 +132,11 @@ _ARG_TYPES = {
 }
 
 
-def deep_tools() -> list:
+def ultra_tools() -> list:
     """Athena's capabilities as native tool definitions.
 
     Generated from the same registry the planner reads, so a capability
-    added there reaches Deep mode without a second description to keep
+    added there reaches Ultra mode without a second description to keep
     in step. Each registry argument reads "name - description", with
     "(optional)" after the name when it may be left out.
     """
@@ -235,7 +235,7 @@ def gather(agent, request: str, steps: list, results: list,
     works unchanged. Returns how many tools ran.
     """
 
-    tools = deep_tools()
+    tools = ultra_tools()
     model = agent.planner_model
 
     messages = [
@@ -248,7 +248,7 @@ def gather(agent, request: str, steps: list, results: list,
     # so a confused model cannot loop forever without running anything.
     rounds = 0
 
-    while ran < DEEP_GATHER_STEPS and rounds < DEEP_GATHER_STEPS:
+    while ran < ULTRA_GATHER_STEPS and rounds < ULTRA_GATHER_STEPS:
 
         rounds += 1
 
@@ -261,7 +261,7 @@ def gather(agent, request: str, steps: list, results: list,
         calls = reply.get("tool_calls") or []
 
         if not calls:
-            print(f"[DEEP] gatherer finished: {reply.get('content', '')[:200]!r}")
+            print(f"[ULTRA] gatherer finished: {reply.get('content', '')[:200]!r}")
             break
 
         messages.append({
@@ -279,7 +279,7 @@ def gather(agent, request: str, steps: list, results: list,
             if capability is None:
                 feedback = f"ERROR: there is no tool called {call.get('name')!r}."
 
-            elif ran >= DEEP_GATHER_STEPS:
+            elif ran >= ULTRA_GATHER_STEPS:
                 feedback = "Not run: the step budget for this question is used up."
 
             else:
@@ -317,7 +317,7 @@ def gather(agent, request: str, steps: list, results: list,
                 "tool_name": call.get("name") or "",
             })
 
-    print(f"[DEEP] gathered {ran} step(s)")
+    print(f"[ULTRA] gathered {ran} step(s)")
 
     return ran
 
@@ -333,7 +333,7 @@ def unload_ollama_models(agent):
         try:
             subprocess.run(["ollama", "stop", name], check=False)
         except Exception as error:
-            print(f"[DEEP] could not unload {name}: {error}")
+            print(f"[ULTRA] could not unload {name}: {error}")
 
 
 def _duration(seconds: float) -> str:
@@ -430,7 +430,7 @@ Current User Request:
 {prompt}
 """
 
-        may_ask = rounds < DEEP_MORE_ROUNDS
+        may_ask = rounds < ULTRA_MORE_ROUNDS
         system = agent._styled(_agent._select_grounded_prompt(kept_steps))
 
         if may_ask:
@@ -443,7 +443,7 @@ Current User Request:
             return (raw, prompt, plan, kept_steps, kept_results,
                     sentence_map, sentence_origin)
 
-        print(f"[DEEP] writer needs more: {need!r}")
+        print(f"[ULTRA] writer needs more: {need!r}")
         rounds += 1
 
         before = sum(1 for r in results if r.get("success", True))
@@ -454,8 +454,8 @@ Current User Request:
             # The gatherer found nothing new. Another round would only
             # repeat the same request, so the final round is forced to
             # answer from what exists.
-            print("[DEEP] nothing new gathered; writing a final answer")
-            rounds = DEEP_MORE_ROUNDS
+            print("[ULTRA] nothing new gathered; writing a final answer")
+            rounds = ULTRA_MORE_ROUNDS
 
 
 def answer_directly(agent, message: str) -> str:

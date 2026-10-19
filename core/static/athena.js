@@ -140,7 +140,9 @@
     ruler.remove();
   }
 
-  async function applyMode(name) {
+  /* `announce` is set only for a switch the user made in the picker,
+     not for restoring the saved mode when the page loads. */
+  async function applyMode(name, announce) {
     /* Refused outright while a reply is running. Switching unloads the
        model that is halfway through answering, so the running turn
        would fail on its next call. The picker is disabled during a
@@ -169,8 +171,10 @@
       const data = await res.json();
 
       if (data.ok) {
+        const switchedToUltra = data.mode === "ultra" && currentMode !== "ultra";
         currentMode = data.mode;
         localStorage.setItem("athena-mode", currentMode);
+        if (announce && switchedToUltra) showUltraNotice();
       } else {
         currentMode = data.mode;
         alert(data.error || "That mode couldn't be loaded.");
@@ -192,7 +196,7 @@
     }
   }
 
-  modeSelect.addEventListener("change", () => applyMode(modeSelect.value));
+  modeSelect.addEventListener("change", () => applyMode(modeSelect.value, true));
 
   loadModes();
 
@@ -399,8 +403,22 @@
   const toastUndo = document.getElementById("toast-undo");
   const toastTimer = document.getElementById("toast-timer");
 
-  function showToast(text, onUndo) {
+  /* Closes a notice when its bar runs out. Deletions close themselves
+     through their own commit timer instead. */
+  let noticeTimer = null;
+
+  /* Also used for notices, which pass their own button label and
+     duration and need their text to wrap onto more than one line. */
+  function showToast(text, onUndo, options) {
+    options = options || {};
+    const seconds = options.seconds || UNDO_SECONDS;
+
+    /* Whatever replaces a notice must not be closed by its timer. */
+    clearTimeout(noticeTimer);
+
     toastText.textContent = text;
+    toastUndo.textContent = options.label || "Undo";
+    toast.classList.toggle("notice", Boolean(options.notice));
     toast.hidden = false;
 
     /* Restarted from the beginning each time. Without clearing it the
@@ -408,7 +426,7 @@
        second delete would show a bar that was already half gone. */
     toastTimer.style.animation = "none";
     void toastTimer.offsetWidth;   // forces the style to be applied
-    toastTimer.style.animation = `drain ${UNDO_SECONDS}s linear forwards`;
+    toastTimer.style.animation = `drain ${seconds}s linear forwards`;
 
     toastUndo.onclick = onUndo;
   }
@@ -417,6 +435,28 @@
     toast.hidden = true;
     toastTimer.style.animation = "none";
     toastUndo.onclick = null;
+    clearTimeout(noticeTimer);
+  }
+
+  /* Switching to Ultra deserves a word of warning, but not a dialog to
+     dismiss: it is shown the way a deletion is, drains, and goes. The
+     button opens the limits, which is the thing to do about it. */
+  const ULTRA_NOTICE_SECONDS = 14;
+
+  function showUltraNotice() {
+    /* A deletion still counting down is committed first, so its own
+       timer cannot later close this notice part-way through. */
+    commitPendingDelete();
+
+    showToast(
+      "Ultra writes with a 235-billion-parameter model streamed from your " +
+      "SSD. Answers can take an hour or more and use most of your GPU, CPU " +
+      "and RAM. To keep using your PC meanwhile, set caps in Limits.",
+      () => { hideToast(); showLimits(true); },
+      { label: "Limits", seconds: ULTRA_NOTICE_SECONDS, notice: true },
+    );
+
+    noticeTimer = setTimeout(hideToast, ULTRA_NOTICE_SECONDS * 1000);
   }
 
   /* At most one at a time. Starting a second delete commits the
@@ -745,7 +785,7 @@
 
   function fmtDuration(seconds) {
     if (seconds < 60) return seconds.toFixed(1) + "s";
-    // Deep mode answers can run past an hour; "125m 00s" is hard to read.
+    // Ultra mode answers can run past an hour; "125m 00s" is hard to read.
     if (seconds >= 3600) {
       const h = Math.floor(seconds / 3600);
       const mins = Math.floor((seconds % 3600) / 60);

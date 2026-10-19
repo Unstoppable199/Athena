@@ -1215,11 +1215,11 @@ print("\n--- modes ---")
 from core.agent import MODES, DEFAULT_MODE, _mode_config, resolve_mode
 from core.router import looks_arithmetic
 
-# Deep mode is appended only where ATHENA_DEEP_MODEL_PATH is set, so
+# Ultra mode is appended only where ATHENA_ULTRA_MODEL_PATH is set, so
 # the list is the three standard modes, optionally followed by it.
-check("three modes, in order (plus Deep when configured)",
+check("three modes, in order (plus Ultra when configured)",
       list(MODES) in (["fast", "balanced", "max"],
-                      ["fast", "balanced", "max", "deep"]),
+                      ["fast", "balanced", "max", "ultra"]),
       f"got: {list(MODES)}")
 
 check("balanced is the default",
@@ -4444,24 +4444,24 @@ _shutil.rmtree(_audit_root, ignore_errors=True)
 
 
 # ----------------------------------------------------------------
-# Deep mode: gatherer tools, writer hand-back, stop, llama.cpp stream
+# Ultra mode: gatherer tools, writer hand-back, stop, llama.cpp stream
 # ----------------------------------------------------------------
-print("\n--- deep mode ---")
+print("\n--- ultra mode ---")
 
-from core import deep_mode as _deep
+from core import ultra_mode as _ultra
 from core.agent import PROGRESS as _PROGRESS, Stopped as _Stopped, MODES as _MODES
 from models import llamacpp_model as _llama
 from models.llamacpp_model import LlamaCppModel, _ollama_shaped_usage
 
-_tools = {t["function"]["name"]: t["function"] for t in _deep.deep_tools()}
+_tools = {t["function"]["name"]: t["function"] for t in _ultra.ultra_tools()}
 
-check("deep tools have no dotted names",
+check("ultra tools have no dotted names",
       all("." not in name for name in _tools), f"got: {sorted(_tools)}")
-check("deep tools leave out code execution and chat",
+check("ultra tools leave out code execution and chat",
       not {"code_run", "code_generate", "python_run", "chat"} & set(_tools),
       f"got: {sorted(_tools)}")
 _fx = _tools["finance_exchange"]["parameters"]
-check("deep tool arguments keep their types and optionality",
+check("ultra tool arguments keep their types and optionality",
       _fx["properties"]["amount"]["type"] == "number"
       and set(_fx["required"]) == {"base", "target"}
       and _tools["web_search"]["parameters"]["properties"]["queries"]["type"] == "array",
@@ -4519,15 +4519,15 @@ class _TypeExecutor:
         return [self.by_type[step["type"]]]
 
 
-def _deep_agent(gatherer, composer, executor):
+def _ultra_agent(gatherer, composer, executor):
     a = build_agent(FakePlanner([]), executor, FakeModel({}))
     a.planner_model = gatherer
     a.composer_model = composer
     return a
 
 
-_real_unload = _deep.unload_ollama_models
-_deep.unload_ollama_models = lambda agent: None
+_real_unload = _ultra.unload_ollama_models
+_ultra.unload_ollama_models = lambda agent: None
 
 try:
     # The gatherer searches, repeats itself (deduplicated), and stops.
@@ -4550,11 +4550,11 @@ try:
     _g.rounds = [[_search], [_search], [], [{"name": "filesystem_read",
                  "arguments": {"path": "C:\\Notes\\trip.txt"}}], []]
 
-    _deep_answer = _deep_agent(_g, _c, _ex).respond("What's the weather in London?")
+    _ultra_answer = _ultra_agent(_g, _c, _ex).respond("What's the weather in London?")
 
-    check("deep answer comes from the writer and passes grounding",
-          "partly cloudy" in _deep_answer, f"got: {_deep_answer!r}")
-    check("deep gatherer's duplicate call is not run twice",
+    check("ultra answer comes from the writer and passes grounding",
+          "partly cloudy" in _ultra_answer, f"got: {_ultra_answer!r}")
+    check("ultra gatherer's duplicate call is not run twice",
           [s["type"] for s in _ex.calls] == ["web.search", "filesystem.read"],
           f"got: {_ex.calls}")
     check("writer's request reaches the gatherer verbatim",
@@ -4563,12 +4563,12 @@ try:
     check("writer server runs once per round and is always stopped",
           _c.starts == 2 and _c.stops == 2, f"starts={_c.starts} stops={_c.stops}")
     check("writer may ask for more only while rounds remain",
-          _c.schemas[0] is _deep.WRITER_SCHEMA, f"got: {_c.schemas}")
+          _c.schemas[0] is _ultra.WRITER_SCHEMA, f"got: {_c.schemas}")
 
     # Nothing to look up: the writer answers on its own, without a schema.
     _c2 = _FakeComposer(["Hello! How can I help?"])
-    _direct = _deep_agent(_FakeGatherer([[]]), _c2, _TypeExecutor({})).respond("hi there")
-    check("deep mode with no tools lets the writer answer directly",
+    _direct = _ultra_agent(_FakeGatherer([[]]), _c2, _TypeExecutor({})).respond("hi there")
+    check("ultra mode with no tools lets the writer answer directly",
           _direct == "Hello! How can I help?" and _c2.schemas == [None],
           f"got: {_direct!r}, {_c2.schemas}")
 
@@ -4580,7 +4580,7 @@ try:
     _c3 = _FakeComposer(["unused"], on_complete=_press_stop)
     _stopped = False
     try:
-        _deep_agent(_FakeGatherer([[]]), _c3, _TypeExecutor({})).respond("hi")
+        _ultra_agent(_FakeGatherer([[]]), _c3, _TypeExecutor({})).respond("hi")
     except _Stopped:
         _stopped = True
     finally:
@@ -4589,20 +4589,20 @@ try:
           _stopped and _c3.stops == 1, f"stopped={_stopped} stops={_c3.stops}")
 
 finally:
-    _deep.unload_ollama_models = _real_unload
+    _ultra.unload_ollama_models = _real_unload
 
 # The composer is not an Ollama model; `ollama stop` must never see it.
-_MODES["_deep_probe"] = dict(_MODES["fast"], composer="Probe-235B")
+_MODES["_ultra_probe"] = dict(_MODES["fast"], composer="Probe-235B")
 try:
     _probe = object.__new__(Agent)
-    _probe._build_for_mode("_deep_probe")
+    _probe._build_for_mode("_ultra_probe")
     check("composer is built for a mode that names one, not started, not in Ollama's set",
           isinstance(_probe.composer_model, LlamaCppModel)
           and not _probe.composer_model.running
           and "Probe-235B" not in _probe.models_in_use(),
           f"got: {_probe.models_in_use()}")
 finally:
-    del _MODES["_deep_probe"]
+    del _MODES["_ultra_probe"]
 
 _usage = _ollama_shaped_usage(
     {"usage": {"prompt_tokens": 900, "completion_tokens": 40},

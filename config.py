@@ -60,32 +60,32 @@ FAST_MODEL = os.environ.get("ATHENA_FAST_MODEL", "qwen3:8b")
 FAST_VISION_MODEL = os.environ.get("ATHENA_FAST_VISION_MODEL", "gemma3:4b")
 EMBED_MODEL = os.environ.get("ATHENA_EMBED_MODEL", "nomic-embed-text")
 
-# Deep mode: a mid-size Ollama model gathers evidence with tools, then a
+# Ultra mode: a mid-size Ollama model gathers evidence with tools, then a
 # very large GGUF model served by llama.cpp writes the answer. The large
 # model is far bigger than RAM, so llama.cpp memory-maps it and pages
 # expert weights in from the SSD as each token needs them. The mode only
-# appears when DEEP_MODEL_PATH points at the model's first GGUF shard.
-DEEP_GATHER_MODEL = os.environ.get("ATHENA_DEEP_GATHER_MODEL", "gpt-oss:20b")
-DEEP_SERVER_EXE = os.environ.get("ATHENA_DEEP_SERVER_EXE", "llama-server")
-DEEP_MODEL_PATH = os.environ.get("ATHENA_DEEP_MODEL_PATH", "")
-DEEP_MODEL_LABEL = os.environ.get("ATHENA_DEEP_MODEL_LABEL", "Qwen3-235B-A22B")
-DEEP_SERVER_PORT = _integer("ATHENA_DEEP_SERVER_PORT", 8081)
+# appears when ULTRA_MODEL_PATH points at the model's first GGUF shard.
+ULTRA_GATHER_MODEL = os.environ.get("ATHENA_ULTRA_GATHER_MODEL", "gpt-oss:20b")
+ULTRA_SERVER_EXE = os.environ.get("ATHENA_ULTRA_SERVER_EXE", "llama-server")
+ULTRA_MODEL_PATH = os.environ.get("ATHENA_ULTRA_MODEL_PATH", "")
+ULTRA_MODEL_LABEL = os.environ.get("ATHENA_ULTRA_MODEL_LABEL", "Qwen3-235B-A22B")
+ULTRA_SERVER_PORT = _integer("ATHENA_ULTRA_SERVER_PORT", 8081)
 # Starting values for an 8 GB card: every expert tensor left on the CPU
 # side where mmap streams it from disk, everything else on the GPU as
 # far as llama.cpp's automatic fitting allows. -ngl is deliberately not
 # pinned here: the resource limiter caps VRAM through --fit, which only
 # adjusts arguments that were left unset. A quantised KV cache keeps the
 # context inside the card.
-DEEP_SERVER_ARGS = os.environ.get(
-    "ATHENA_DEEP_SERVER_ARGS",
+ULTRA_SERVER_ARGS = os.environ.get(
+    "ATHENA_ULTRA_SERVER_ARGS",
     "-ot exps=CPU -c 12288 -b 2048 -ub 2048 "
     "--cache-type-k q8_0 --cache-type-v q8_0",
 )
 # Hours, not minutes: one answer can legitimately take this long.
-DEEP_TIMEOUT_SECONDS = _integer("ATHENA_DEEP_TIMEOUT_SECONDS", 4 * 60 * 60)
-DEEP_GATHER_STEPS = _integer("ATHENA_DEEP_GATHER_STEPS", 6)
+ULTRA_TIMEOUT_SECONDS = _integer("ATHENA_ULTRA_TIMEOUT_SECONDS", 4 * 60 * 60)
+ULTRA_GATHER_STEPS = _integer("ATHENA_ULTRA_GATHER_STEPS", 6)
 # How many times the writer may send the gatherer back for more.
-DEEP_MORE_ROUNDS = _integer("ATHENA_DEEP_MORE_ROUNDS", 2)
+ULTRA_MORE_ROUNDS = _integer("ATHENA_ULTRA_MORE_ROUNDS", 2)
 
 
 def _optional_number(name: str):

@@ -1,19 +1,19 @@
 """
-Side-by-side benchmark: Balanced against Deep.
+Side-by-side benchmark: Balanced against Ultra.
 
-Deep mode trades time for a far larger writing model. Whether that
+Ultra mode trades time for a far larger writing model. Whether that
 trade is worth it is an empirical question, so this asks both modes the
 same questions and records what each one cost and produced: wall time,
 tools used, tokens, whether the answer survived grounding or fell back
 to verified-evidence text, and the answer itself.
 
-Run it by hand, overnight - a Deep answer can take an hour or more:
+Run it by hand, overnight - a Ultra answer can take an hour or more:
 
-    .venv/Scripts/python tests/deep_benchmark.py
-    .venv/Scripts/python tests/deep_benchmark.py --modes deep --only 1,4
+    .venv/Scripts/python tests/ultra_benchmark.py
+    .venv/Scripts/python tests/ultra_benchmark.py --modes ultra --only 1,4
 
-Needs Ollama, the internet for the web cases, and ATHENA_DEEP_MODEL_PATH
-set for Deep. Results go to workspace/deep_benchmark.md, written after
+Needs Ollama, the internet for the web cases, and ATHENA_ULTRA_MODEL_PATH
+set for Ultra. Results go to workspace/ultra_benchmark.md, written after
 every answer so an interrupted run keeps what it finished.
 """
 
@@ -103,7 +103,7 @@ def run_one(agent: Agent, question: str) -> dict:
 
 def write_report(path: Path, rows: list):
     lines = [
-        "# Athena: Balanced vs Deep",
+        "# Athena: Balanced vs Ultra",
         "",
         "| # | Mode | Time | Tools | Model calls | Tokens read / written | Grounded | Answer |",
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -127,7 +127,7 @@ def write_report(path: Path, rows: list):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--modes", default="balanced,deep",
+    parser.add_argument("--modes", default="balanced,ultra",
                         help="comma-separated modes to compare")
     parser.add_argument("--only", default="",
                         help="comma-separated question numbers, e.g. 1,4")
@@ -138,7 +138,7 @@ def main():
 
     if missing:
         sys.exit(f"Unknown or unconfigured mode(s): {missing}. "
-                 "Deep needs ATHENA_DEEP_MODEL_PATH in .env.")
+                 "Ultra needs ATHENA_ULTRA_MODEL_PATH in .env.")
 
     picked = (
         [int(n) for n in args.only.split(",") if n.strip()]
@@ -146,7 +146,7 @@ def main():
     )
 
     WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
-    report = WORKSPACE_DIR / "deep_benchmark.md"
+    report = WORKSPACE_DIR / "ultra_benchmark.md"
     rows = []
 
     # A throwaway store, so benchmark turns never appear in the sidebar.
