@@ -3783,6 +3783,10 @@ class _FakeBitmap:
 
 
 class _FakePage:
+    def get_size(self):
+        # US Letter in points, as pypdfium2 reports it.
+        return (612.0, 792.0)
+
     def render(self, scale=None):
         return _FakeBitmap()
 
@@ -4500,7 +4504,7 @@ class _FakeComposer:
         self.stops += 1
 
     def complete(self, system, message, schema=None, num_predict=None,
-                 think=None, on_token=None):
+                 think=None, on_token=None, should_stop=None):
         self.schemas.append(schema)
         if self.on_complete:
             self.on_complete(on_token)
@@ -5247,6 +5251,239 @@ check("this machine's hardware is read without errors",
       _live["cpu_threads"] >= 1 and isinstance(_live["gpus"], list)
       and set(_live) >= {"cpu", "cpu_threads", "ram_gb", "gpus", "gpu", "vram_gb"},
       f"got: {_live}")
+
+
+# ----------------------------------------------------------------
+# Code review fixes (October 2026)
+# ----------------------------------------------------------------
+print("\n--- code review: files and services ---")
+
+import tempfile as _tf
+import zipfile as _zf
+from services.filesystem import FilesystemService as _FS
+
+_fs = _FS()
+_cr_root = Path(_tf.mkdtemp())
+try:
+    def _mk(rel, data=b"secret=1\n"):
+        f = _cr_root / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(data)
+        return f
+
+    _secrets = ["id_ecdsa", ".aws/credentials", "prod.env", ".git-credentials", "key.ppk",
+                "client_secret_1.json", "_netrc", ".pgpass", "v.kdbx", "terraform.tfstate",
+                ".envrc", ".config/gh/hosts.yml", ".ssh/config", ".env.local"]
+    _normal = [".env.example", "id_rsa.pub", "environment.md", "notes.txt"]
+    for _r in _secrets + _normal:
+        _mk(_r)
+    check("common secret files and folders are refused",
+          not [r for r in _secrets if _fs.read(str(_cr_root / r))["success"]],
+          [r for r in _secrets if _fs.read(str(_cr_root / r))["success"]])
+    check("ordinary files that look similar are still read",
+          all(_fs.read(str(_cr_root / r))["success"] for r in _normal))
+
+    _mk("credentials.json")
+    check("Windows aliases of a secret file are refused (trailing dot/space, stream)",
+          not any(_fs.read(str(_cr_root) + "\\" + a)["success"]
+                  for a in ["credentials.json.", "credentials.json ", "credentials.json::$DATA"]))
+    check("network paths are refused before Windows connects to them",
+          not _fs.read(r"\\server\share\x.txt")["success"]
+          and not _fs.exists(r"\\server\share")["success"]
+          and not _fs.info("//server/share")["success"])
+
+    check("UTF-16 text and a UTF-8 BOM decode cleanly",
+          _fs.read(str(_mk("ps.txt", "Hello world".encode("utf-16"))))["data"] == "Hello world"
+          and _fs.read(str(_mk("b.csv", b"\xef\xbb\xbfname,age\n")))["data"].startswith("name"))
+
+    from openpyxl import Workbook as _WB
+    from openpyxl.styles import Font as _Font
+    _wb = _WB(); _wb.active["A1"] = "hello"; _wb.active["XFD1048576"].font = _Font(bold=True)
+    _wb.save(_cr_root / "trap.xlsx")
+    import time as _cr_time
+    _t0 = _cr_time.time()
+    _xl = _fs.read(str(_cr_root / "trap.xlsx"))
+    _dt = _cr_time.time() - _t0
+    check("a spreadsheet claiming 17 billion cells reads in moments",
+          _xl["success"] and "hello" in _xl["data"] and _dt < 10, f"{_dt:.1f}s {_xl}")
+
+    with _zf.ZipFile(_cr_root / "bomb.docx", "w", _zf.ZIP_DEFLATED) as _z:
+        _z.writestr("[Content_Types].xml", "<x/>")
+        _z.writestr("word/document.xml", b"\0" * (60 * 2**20))
+    check("a zip bomb disguised as .docx is refused before parsing",
+          not _fs.read(str(_cr_root / "bomb.docx"))["success"])
+
+    from services.python_runner import PythonRunnerService as _Runner
+    _runner = _Runner()
+    _script = _mk("w/say.py", b"import os\nprint('25\\u00b0C \\u20b9', os.getcwd())\n")
+    _ran = _runner.run(str(_script))
+    check("scripts print non-ASCII text and run in their own folder",
+          _ran["success"] and "25\u00b0C \u20b9" in _ran["data"]["stdout"]
+          and str(_script.parent) in _ran["data"]["stdout"], _ran)
+    _waits = _runner.run(str(_mk("w/ask.py", b"x = input()\nprint('got', x)\n")))
+    check("a script asking for input fails fast instead of waiting on the console",
+          _waits["success"] and _waits["data"]["return_code"] != 0)
+    _old_cap = _Runner.MAX_OUTPUT_BYTES
+    _Runner.MAX_OUTPUT_BYTES = 1000
+    try:
+        _big = _runner.run(str(_mk("w/big.py", b"print('x' * 50000)\n")))
+    finally:
+        _Runner.MAX_OUTPUT_BYTES = _old_cap
+    check("runaway output is cut off, with a note saying so",
+          len(_big["data"]["stdout"]) < 1200 and "truncated" in _big["data"]["stdout"])
+finally:
+    _shutil.rmtree(_cr_root, ignore_errors=True)
+
+from services.code_service import CodeService as _CodeService
+import services.code_service as _code_mod
+
+# A throwaway workspace with a decoy file beside it, so a regression
+# here can never overwrite anything real.
+_ws_root = Path(_tf.mkdtemp())
+_real_ws = _code_mod.WORKSPACE_DIR
+try:
+    _code_mod.WORKSPACE_DIR = _ws_root / "workspace"
+    _code_mod.WORKSPACE_DIR.mkdir()
+    _decoy = _ws_root / "decoy.py"
+    _decoy.write_text("ORIGINAL\n", encoding="utf-8")
+    _cs = object.__new__(_CodeService)
+    _cs.filesystem = _FS()
+    _cs._write_program = lambda spec: "print(1)\n"
+    _conflict = _cs.generate("anything", "../decoy.py")
+    check("a '..' path out of the workspace still asks before overwriting",
+          _conflict.get("conflict") is True
+          and _decoy.read_text(encoding="utf-8") == "ORIGINAL\n", f"got: {_conflict}")
+finally:
+    _code_mod.WORKSPACE_DIR = _real_ws
+    _shutil.rmtree(_ws_root, ignore_errors=True)
+
+check("NaN and infinity are refused as limits",
+      _rejects({"ram_gb": "nan"}) and _rejects({"vram_gb": "inf"}) and _rejects({"cpu_threads": "nan"}))
+
+from services.conversation_store import _slug as _cslug
+check("non-Latin first messages make valid conversation ids",
+      _cslug("Résumé help") == "resume-help" and _cslug("नमस्ते") == "" and _cslug("你好") == "")
+
+print("\n--- code review: orchestration ---")
+
+from core.router import (asks_current_datetime as _now_q, looks_like_a_choice as _choice)
+from core.agent import (_snippet_from_message as _snip, _memory_reply as _mem,
+                        _update_user_profile as _prof, _pending_weather_step as _city,
+                        _asks_for_legal_guarantee as _legal, _DELETE_LOCAL_RE as _del_re,
+                        _strip_markdown as _strip_md, _user_facing_error as _ufe)
+
+_fence = "```python\nprint(1)\n```"
+check("pasted code runs only when Athena is asked to run it",
+      _snip("Why does this test fail? " + _fence) is None
+      and _snip("Don't run it, just explain: " + _fence) is None
+      and _snip("can you run this? " + _fence) == "print(1)")
+check("historical 'what year/time' questions don't read the clock",
+      not _now_q("what year did world war 2 end") and not _now_q("what time does the bank close")
+      and _now_q("what time is it") and _now_q("what's the date"))
+_ms = ConversationState(messages=[{"role": "user", "content": "hi there"}],
+                        user_profile={"name": "Riya", "course": "CS"})
+check("knowledge questions are not answered from conversation memory",
+      _mem(_ms, "what was the first novel Stephen King wrote") is None
+      and _mem(_ms, "what name did Prince use in 1993") is None
+      and _mem(_ms, "what do economists study") is None
+      and _mem(_ms, "what was the first thing i said?"))
+_wx = ConversationState()
+_wx.last_capabilities = ["weather.current"]
+_wx.last_capability_steps = [{"type": "weather.current", "args": {"location": "Delhi"}}]
+from core.router import challenges_last_lookup as _challenge, continues_a_lookup as _continue
+check("'no, I meant Mumbai' asks about Mumbai instead of replaying Delhi",
+      not _challenge(_wx, "no, I meant Mumbai") and not _challenge(_wx, "no, Mumbai")
+      and _challenge(_wx, "isn't it 45 degrees?"))
+check("'ok thanks' after a lookup ends it",
+      not _continue(_wx, "ok thanks") and not _continue(_wx, "lol nice"))
+_pf = ConversationState()
+_pf.pending_file_paths = ["a", "b", "c"]
+check("an unanswered file choice doesn't capture unrelated messages",
+      resolve_pending_file_selection(_pf, "who won the first world cup") is None
+      and resolve_pending_file_selection(_pf, "give me a few seconds") is None
+      and not _choice("hello") and resolve_pending_file_selection(_pf, "#3") == "c")
+check("'never mind' is not looked up as a city", _city("never mind") is None and _city("Pune"))
+check("'I'm bored' isn't a name, 'my name is' wins, 'call me later' isn't a name",
+      "name" not in _prof({}, "I'm bored.")
+      and _prof(_prof({}, "I'm bored."), "my name is Riya")["name"] == "Riya"
+      and "preferred_name" not in _prof({}, "call me later"))
+check("ordinary 'confirm' and 'remove ... from a file' are not refused",
+      not _legal("confirm what Newton's second law says")
+      and _legal("can you guarantee this contract is legal")
+      and not _del_re.search(r"remove duplicate rows from C:\x\a.csv")
+      and _del_re.search(r"delete C:\docs\receipt.txt"))
+_code_reply = "Here:\n```python\nclass A:\n    def __init__(self, **kw):\n        pass\n```"
+check("code in a chat reply survives markdown clean-up",
+      "__init__" in _strip_md(_code_reply, flatten=False)
+      and "**kw" in _strip_md(_code_reply, flatten=False)
+      and "        pass" in _strip_md(_code_reply, flatten=False))
+check("closing braces and tags are not collapsed as a loop",
+      not _collapse("<div>\n<div>\n</div>\n</div>\n</div>")[1]
+      and not _collapse("```\n}\n}\n}\n```")[1])
+check("tracebacks are kept out of chat",
+      "Traceback" not in _ufe("Traceback (most recent call last):\n  x\nValueError: y")
+      and _ufe("File does not exist.") == "File does not exist.")
+
+print("\n--- code review: web layer ---")
+
+class _RetryAgent:
+    mode = "fast"
+
+    def __init__(self):
+        self.state = ConversationState(messages=[
+            {"role": "user", "content": "Q1"}, {"role": "assistant", "content": "A1"}])
+
+    def take_back_last_turn(self):
+        message = self.state.messages[-2]["content"]
+        del self.state.messages[-2:]
+        return message
+
+    def respond(self, message, image_path=None):
+        raise _Stopped()
+
+    def shutdown(self):
+        pass
+
+
+_real_agent3 = _webapp.agent
+_webapp.agent = _RetryAgent()
+try:
+    _wc = _TestClient(_webapp.app)
+    _redo = _wc.post("/retry").json()
+    check("a stopped redo keeps the exchange it was redoing",
+          _redo["stopped"] and [m["content"] for m in _webapp.agent.state.messages] == ["Q1", "A1"],
+          f"got: {_redo} {_webapp.agent.state.messages}")
+
+    check("requests addressed to another host name are refused (DNS rebinding)",
+          _TestClient(_webapp.app, base_url="http://evil.example:8000").get("/modes").status_code == 400)
+    check("state-changing requests from another website are refused",
+          _wc.post("/stop", headers={"Origin": "https://evil.example"}).status_code == 403
+          and _wc.post("/stop", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+          and _wc.post("/stop", headers={"Origin": "http://127.0.0.1:8000"}).status_code == 200)
+
+    _webapp._TURN.acquire()
+    _old_wait = _webapp._TURN_WAIT_SECONDS
+    _webapp._TURN_WAIT_SECONDS = 0.1
+    try:
+        _busy2 = _wc.post("/chat", json={"message": "hi"}).json()
+    finally:
+        _webapp._TURN_WAIT_SECONDS = _old_wait
+        _webapp._TURN.release()
+    check("a 'still finishing' reply is marked as an error, not an answer",
+          _busy2["error"] is True and "still finishing" in _busy2["response"])
+
+    _page = _wc.get("/").text
+    check("the page loads its script and styles versioned by modification time",
+          "athena.js?v=2" not in _page and _re_missing_subject.search(r"athena\.js\?v=\d{9,}", _page))
+finally:
+    _webapp.agent = _real_agent3
+
+_quoted = LlamaCppModel(model_path="m.gguf", exe="x",
+                        extra_args='-ot exps=CPU --lora "C:\\My Models\\a.gguf"')
+_quoted_cmd = _quoted._command(dict(_rl.DEFAULTS))
+check("quoted paths in the llama.cpp arguments reach it without the quotes",
+      "C:\\My Models\\a.gguf" in _quoted_cmd and '"C:\\My Models\\a.gguf"' not in _quoted_cmd,
+      f"got: {_quoted_cmd}")
 
 
 # ----------------------------------------------------------------

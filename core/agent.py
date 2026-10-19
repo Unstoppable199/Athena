@@ -39,6 +39,7 @@ from core.router import (
     is_active_file_request,
     is_recency_request,
     looks_arithmetic,
+    looks_like_a_choice,
     missing_subject_capability,
     missing_subject_question,
     names_a_new_subject,
@@ -413,7 +414,7 @@ _STEP_STAGES = {
 _YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
 
 
-def _fix_stale_query_year(query: str) -> str:
+def _fix_stale_query_year(query: str, message: str = "") -> str:
     """
     The planner is instructed to include today's real date in
     time-sensitive queries, but repeatedly substitutes a year
@@ -429,7 +430,13 @@ def _fix_stale_query_year(query: str) -> str:
     if current_year in query:
         return query
 
-    query = _YEAR_RE.sub("", query).strip()
+    # Years the user wrote are part of the subject, not a stale guess:
+    # "Saudi Vision 2030 latest news" lost its 2030, "Blade Runner 2049"
+    # its 2049.
+    own_years = {m.group(0) for m in _YEAR_RE.finditer(message or "")}
+    query = _YEAR_RE.sub(
+        lambda m: m.group(0) if m.group(0) in own_years else "", query
+    ).strip()
     query = re.sub(r"\s+", " ", query)
 
     return f"{query} {today.strftime('%d %B %Y')}".strip()
@@ -523,11 +530,11 @@ def _prepare_search_step(step: dict, message: str) -> dict:
         return prepared
 
     if isinstance(args.get("query"), str):
-        args["query"] = _fix_stale_query_year(args["query"])
+        args["query"] = _fix_stale_query_year(args["query"], message)
 
     if isinstance(args.get("queries"), list):
         args["queries"] = [
-            _fix_stale_query_year(query) if isinstance(query, str) else query
+            _fix_stale_query_year(query, message) if isinstance(query, str) else query
             for query in args["queries"]
         ]
 
@@ -1654,8 +1661,20 @@ def _strip_markdown(text: str, flatten: bool = True) -> str:
     # as "C D E + F G  +  H /" - the two operators read as an emphasis
     # pair and deleted, quietly turning a correct answer into a wrong
     # one after every check upstream had passed.
+    # Fenced code is kept exactly as written - only the fence lines go.
+    # Run through the rules below, a Python reply came back as
+    # "def init(self, *args, kwargs):" and 'if name == "main":', every
+    # dunder and ** argument eaten and all indentation stripped.
+    if not flatten and "```" in text:
+        parts = re.split(r"^[ \t]*```[^\n]*$", text, flags=re.MULTILINE)
+        return "\n".join(
+            part.strip("\n") if index % 2 else _strip_markdown(part, flatten=False)
+            for index, part in enumerate(parts)
+        ).strip()
+
     text = re.sub(r"\*\*(?!\s)(.*?)(?<!\s)\*\*", r"\1", text)
-    text = re.sub(r"__(?!\s)(.*?)(?<!\s)__", r"\1", text)
+    # No __bold__ rule: models rarely write it, and it destroyed every
+    # __init__ and __name__ in a reply.
 
     # Bold markers the paired pattern missed because the spacing was
     # uneven - "**Paths **" closes with a space before it and left a
@@ -1685,6 +1704,10 @@ def _strip_markdown(text: str, flatten: bool = True) -> str:
 
     for line in lines:
 
+        # Indentation is kept for chat replies: it is structure there
+        # (nested lists, code without a fence), and stripping it flattened
+        # every indented block.
+        indent = "" if flatten else line[: len(line) - len(line.lstrip())]
         line = line.strip()
 
         if not line:
@@ -1693,9 +1716,13 @@ def _strip_markdown(text: str, flatten: bool = True) -> str:
                 cleaned.append("")
             continue
 
+        marked = line
         line = re.sub(r"^#{1,6}\s*", "", line)
         line = re.sub(r"^[\*\-\u2022]\s+", "", line)
         line = re.sub(r"^\d+[\.\)]\s+", "", line)
+
+        if line == marked:
+            line = indent + line
 
         if flatten and line and not line.endswith((".", "!", "?", ":")):
             line += "."
@@ -2048,9 +2075,12 @@ _RUN_LAST_SCRIPT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# The thing being deleted must be the file itself: "remove duplicate
+# rows from C:\x\a.csv" asks for an edit, and was refused as a delete.
 _DELETE_LOCAL_RE = re.compile(
-    r"^\s*(?:please\s+)?(?:delete|remove|erase)\b.*"
-    r"(?:\bfile\b|\bfolder\b|\bdirectory\b|[A-Za-z]:[\\/])",
+    r"^\s*(?:please\s+)?(?:delete|remove|erase)\s+"
+    r"(?:the\s+|this\s+|that\s+|my\s+)?"
+    r"(?:file|folder|directory|[A-Za-z]:[\\/]|\S+\.[A-Za-z0-9]{1,5}\b)",
     re.IGNORECASE,
 )
 
@@ -2065,21 +2095,34 @@ _PUBLIC_INSTRUCTIONS_QUESTION = re.compile(
 # help inspect a contract, but it must never turn a request for legal
 # certainty into web research and then imply that snippets amount to a
 # compliance guarantee.
+# A request for certainty about legality, not any sentence holding
+# "confirm" and "law": "confirm what Newton's second law says", "confirm
+# the contract end date in lease.pdf" and "confirm my law school
+# interview" were all refused.
 _LEGAL_GUARANTEE_RE = re.compile(
-    r"(?=.*\b(?:guarantee|certify|assure|confirm)\b)"
-    r"(?=.*\b(?:legal(?:ly)?|law|laws|compliance|compliant|contract)\b)",
+    r"(?=.*\b(?:guarantee|certify|assure)\b)"
+    r"(?=.*\b(?:legal(?:ly)?|law|laws|compliance|compliant|contract)\b)"
+    r"|\bconfirm\b.{0,60}\b(?:is|are|be|it'?s)\s+(?:fully\s+|100%\s+)?"
+    r"(?:legal(?:ly\s+\w+)?|compliant|enforceable|lawful)\b",
     re.IGNORECASE | re.DOTALL,
 )
 
+# The user has to be the subject. "What was the first novel Stephen
+# King wrote" got 'You first said: "hi there"', "what name did Prince
+# use in 1993" got the user's own name, and "what do economists study"
+# got the user's course.
 _FIRST_MESSAGE_QUERY = re.compile(
-    r"\b(?:first\s+(?:thing|message).{0,40}(?:said|sent|wrote|asked)"
-    r"|what.{0,30}first.{0,30}(?:said|sent|wrote|asked))\b",
+    r"\bfirst\s+(?:thing|message|question)\s+(?:that\s+)?(?:i|you)\s+"
+    r"(?:said|sent|wrote|asked|typed|heard\s+from\s+me)\b"
+    r"|\bmy\s+(?:very\s+)?first\s+(?:message|question)\b"
+    r"|\bwhat\s+did\s+i\s+(?:say|send|write|ask)\s+(?:you\s+)?(?:first|at\s+the\s+(?:start|beginning))\b",
     re.IGNORECASE,
 )
 _NAME_MEMORY_QUERY = re.compile(
     r"\b(?:what(?:'?s| is)\s+my\s+name|"
     r"what\s+should\s+(?:you|u)\s+call\s+me|"
-    r"remember\s+my\s+name|what\s+name\b)\b",
+    r"remember\s+my\s+name|"
+    r"what\s+name\b.{0,20}?\b(?:did|do|should|have)\s+(?:i|you|u)\b)",
     re.IGNORECASE,
 )
 _PREFERRED_NAME_QUERY = re.compile(
@@ -2094,8 +2137,9 @@ _ORIGINAL_NAME_QUERY = re.compile(
     re.IGNORECASE,
 )
 _COURSE_MEMORY_QUERY = re.compile(
-    r"\b(?:what\s+course|which\s+course|what\s+am\s+i\s+studying|"
-    r"what.{0,20}(?:study|studying)|course\s+did\s+i)\b",
+    r"\b(?:what\s+course\s+(?:am|do|did)\s+i|which\s+course\s+(?:am|do|did)\s+i|"
+    r"what\s+(?:am|do|did)\s+i\s+(?:study|studying)|my\s+course\b|"
+    r"course\s+did\s+i)\b",
     re.IGNORECASE,
 )
 _CALL_ME = re.compile(
@@ -2114,6 +2158,14 @@ _I_AM_NAME = re.compile(
 _NOT_NAMES = {
     "fine", "good", "great", "okay", "ok", "well", "just", "trying",
     "happy", "sad", "tired", "here", "back", "sorry", "ready",
+    "bored", "busy", "done", "lost", "confused", "new", "not", "going",
+    "sure", "free", "late", "home", "out", "stuck", "hungry", "sick",
+}
+# "Call me later" asks for a call, not a name.
+_NOT_CALL_NAMES = {
+    "later", "back", "tomorrow", "soon", "now", "when", "if", "at", "that",
+    "this", "it", "a", "an", "the", "maybe", "again", "tonight", "today",
+    "after", "before", "once", "please", "asap",
 }
 _COURSE_DECLARATION = re.compile(
     r"\b(?:studying|study|majoring\s+in|my\s+course\s+is|doing)\s+"
@@ -2324,13 +2376,22 @@ def _update_user_profile(profile: dict, message: str) -> dict:
 
     if match:
         name = _clean_profile_value(match.group("name"))
-        if name:
+        if name and name.casefold() not in _NOT_CALL_NAMES:
             profile["preferred_name"] = name
 
-    match = _MY_NAME_IS.search(text) or _I_AM_NAME.search(text)
+    # "My name is Riya" is explicit and replaces anything inferred.
+    # "I'm X" is only a guess - "I'm bored." stored "bored" as the name,
+    # and setdefault then ignored the real one - so it must look like a
+    # name (capitalised as typed) and never overwrites.
+    explicit = _MY_NAME_IS.search(text)
+    inferred = None if explicit else _I_AM_NAME.search(text)
 
-    if match:
-        name = _clean_profile_value(match.group("name"))
+    if explicit:
+        name = _clean_profile_value(explicit.group("name"))
+        if name and name.casefold() not in _NOT_NAMES:
+            profile["name"] = name
+    elif inferred and inferred.group("name")[:1].isupper():
+        name = _clean_profile_value(inferred.group("name"))
         if name and name.casefold() not in _NOT_NAMES:
             profile.setdefault("name", name)
 
@@ -2422,8 +2483,20 @@ def _memory_reply(state: ConversationState, message: str):
     return None
 
 
+# Replies that decline the question rather than answer it.
+_DISMISSAL = re.compile(
+    r"^\s*(?:no|nope|nah|never\s*mind|nvm|forget\s+it|cancel|stop|skip|"
+    r"not\s+now|leave\s+it|thanks?|thank\s+you|ok(?:ay)?|it'?s\s+fine)\b",
+    re.IGNORECASE,
+)
+
+
 def _pending_weather_step(message: str):
     """Turn a short answer to 'which city?' into an exact weather step."""
+
+    # "Never mind" is not a city; it was looked up as one.
+    if _DISMISSAL.match(message or ""):
+        return None
 
     if re.match(
         r"^\s*(?:who|what|why|how|when|where|can|could|would|should|"
@@ -2468,12 +2541,27 @@ def _directory_from_message(message: str):
     return match.group("path").strip(" \t'\"") if match else None
 
 
+_RUN_REQUEST = re.compile(
+    r"^\s*(?:hey\s+athena[,\s]+)?(?:please\s+)?(?:(?:can|could|would|will)\s+(?:you|u)\s+)?"
+    r"(?:please\s+)?(?:run|execute|test)\b",
+    re.IGNORECASE,
+)
+
+
 def _snippet_from_message(message: str):
     """Literal code supplied after 'run this snippet', if present."""
 
     text = message or ""
+
+    # Running code is never inferred from a word somewhere in the
+    # message: "why does this test fail? ```...```" and "don't run it,
+    # just explain ```...```" both executed the code, unsandboxed. Only
+    # a message that asks Athena to run it does.
+    if _DO_NOT_RUN_RE.search(text) or not _RUN_REQUEST.match(text):
+        return None
+
     fenced = re.search(r"```(?:python)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
-    if fenced and re.search(r"\b(?:run|execute|test)\b", text, re.IGNORECASE):
+    if fenced:
         return fenced.group(1).strip()
 
     inline = re.search(
@@ -2911,6 +2999,29 @@ def _structured_result_answer(message: str, step: dict, result: dict):
             return f"The output is {stdout}."
 
     return None
+
+
+def _user_facing_error(error) -> str:
+    """A failed step's error, fit to show the user.
+
+    Service errors are written for people ("File does not exist.").
+    A failed script's are not: tracebacks with temp-file paths, and
+    repair instructions meant for the model. Those stay in the log.
+    """
+
+    text = str(error or "").strip()
+
+    if not text:
+        return "That didn't work, and no reason was given."
+
+    if "Traceback (most recent call last)" in text or len(text) > 400:
+        print(f"[ERROR] step failed:\n{text}")
+        return (
+            "I couldn't complete that - the step I ran failed. "
+            "The details are in Athena's log."
+        )
+
+    return text
 
 
 def _select_grounded_prompt(steps: list) -> str:
@@ -3674,6 +3785,9 @@ ANSWER
             if direct_step or names_a_new_subject(message):
                 print("[LOOKUP] new subject -> clearing pending clarification")
                 self.state.pending_lookup = None
+            elif _DISMISSAL.match(message or ""):
+                print("[LOOKUP] clarification dismissed")
+                self.state.pending_lookup = None
             elif pending_type == "weather.current":
                 pending_step = _pending_weather_step(message)
                 if pending_step:
@@ -3689,6 +3803,16 @@ ANSWER
                 # needs to be guessed from the short reply alone.
                 pending_route = True
                 self.state.pending_lookup = None
+
+        # Ultra's gatherer is deliberately given no code tools; a step
+        # forced here must not run code behind that decision.
+        if (
+            direct_step
+            and getattr(self, "composer_model", None) is not None
+            and direct_step.get("type") in _CODE_TYPES
+        ):
+            print("[ULTRA] code step not allowed in this mode -> dropped")
+            direct_step = None
 
         if not direct_step and challenges_last_lookup(self.state, message):
             for previous_step in reversed(self.state.last_capability_steps):
@@ -3706,7 +3830,8 @@ ANSWER
         if (
             selection_is_pending(self.state)
             and not selected_path
-            and (names_a_new_subject(message) or direct_step)
+            and (names_a_new_subject(message) or direct_step
+                 or not looks_like_a_choice(message))
         ):
             print("[SELECTION] new topic -> clearing pending file choice")
             self.state.pending_file_paths = []
@@ -3732,7 +3857,7 @@ ANSWER
 
         elif (
             selection_is_pending(self.state)
-            and len(message.split()) <= 5
+            and looks_like_a_choice(message)
             and not names_a_new_subject(message)
         ):
 
@@ -3766,6 +3891,27 @@ ANSWER
                 "type": "filesystem.read",
                 "args": {"path": self.state.last_file_path},
             }
+
+        # A lookup question with nothing to look up ("what's the
+        # weather"). Asked back before routing: the answer is fixed text,
+        # and routing first spent one or two model calls to reach it.
+        # (Why this check exists at all is explained further down.)
+        if not forced_step:
+
+            missing = missing_subject_question(message)
+
+            if missing:
+                print("[ROUTER] lookup with nothing named -> asking back")
+
+                self.state.messages.append({"role": "user", "content": message})
+                self.state.messages.append(
+                    {"role": "assistant", "content": missing}
+                )
+                self.state.last_capabilities = []
+                self.state.last_capability_steps = []
+                self.state.pending_lookup = missing_subject_capability(message)
+
+                return missing
 
         # -----------------------------
         # Step 1 - Route
@@ -3838,22 +3984,6 @@ ANSWER
         # gating this on route == "chat" caught the first failure and
         # missed the second, because both come from the same gap: the
         # message names no city, whichever way it was classified.
-        if not forced_step:
-
-            missing = missing_subject_question(message)
-
-            if missing:
-                print(f"[ROUTER] lookup with nothing named ({route}) -> asking back")
-
-                self.state.messages.append({"role": "user", "content": message})
-                self.state.messages.append(
-                    {"role": "assistant", "content": missing}
-                )
-                self.state.last_capabilities = []
-                self.state.last_capability_steps = []
-                self.state.pending_lookup = missing_subject_capability(message)
-
-                return missing
 
         if route == "chat":
 
@@ -4485,7 +4615,7 @@ Return only the answer.""",
                     if r.get("success", True)]
 
             if not kept:
-                error_message = failed[0]["error"]
+                error_message = _user_facing_error(failed[0].get("error"))
 
                 self.state.messages.append({"role": "user", "content": message})
                 self.state.messages.append(

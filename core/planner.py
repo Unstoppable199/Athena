@@ -1894,8 +1894,12 @@ class Planner:
                 )
 
         if tool == "code.generate":
-            args["overwrite"] = bool(
-                args.get("overwrite", False)
+            # Only a real true. The arguments are not typed by the
+            # schema, and bool("false") is True - an overwrite nobody
+            # agreed to.
+            args["overwrite"] = (
+                args.get("overwrite") is True
+                or str(args.get("overwrite")).strip().lower() == "true"
             )
 
         if tool == "code.run" and not any(

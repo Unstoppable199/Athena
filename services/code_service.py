@@ -309,10 +309,25 @@ class _ArtifactPathRepair(ast.NodeTransformer):
     def visit_Call(self, node):
         node = self.generic_visit(node)
         # python-pptx, python-docx, and openpyxl all write with .save(path).
+        # Only a save that writes this kind of document is redirected: a
+        # chart image saved with img.save("chart.png") was being pointed at
+        # deck.pptx too, so PIL failed on the extension and every repair
+        # was rewritten the same way.
+        target = node.args[0] if node.args else None
+        writes_document = (
+            isinstance(target, ast.Constant)
+            and isinstance(target.value, str)
+            and target.value.strip().casefold().endswith(self.suffix)
+        ) or (
+            # A variable or expression holding the path: allowed unless it
+            # is visibly some other kind of file.
+            target is not None and not isinstance(target, ast.Constant)
+        )
         if (
             isinstance(node.func, ast.Attribute)
             and node.func.attr == "save"
             and node.args
+            and writes_document
             and not (
                 isinstance(node.args[0], ast.Constant)
                 and node.args[0].value == self.expected
@@ -537,7 +552,13 @@ class CodeService:
             # second time, the reply was "a file already exists at
             # calculate_percentage.py, shall I overwrite it?" instead of
             # the number.
-            in_workspace = WORKSPACE_DIR in file.parents
+            #
+            # Resolved first: Path.parents compares text, so
+            # "workspace/../core/agent.py" counted as inside the workspace
+            # and overwrote Athena's own source without asking.
+            file = file.resolve()
+            path = str(file)
+            in_workspace = file.is_relative_to(WORKSPACE_DIR.resolve())
 
             if file.exists() and not overwrite and not in_workspace:
 

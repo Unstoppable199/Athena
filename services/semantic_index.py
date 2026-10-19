@@ -26,6 +26,7 @@ Deliberately modest in scope:
 import json
 import math
 import os
+import time
 from pathlib import Path
 
 import ollama
@@ -198,6 +199,8 @@ class SemanticIndex:
         self.filesystem = filesystem
         self.path = Path(path or INDEX_PATH)
         self._entries = None
+        # When the last index() finished, for deciding when to refresh.
+        self._indexed_at = None
 
     # ------------------------------------------------------------
     # Storage
@@ -211,11 +214,32 @@ class SemanticIndex:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             self._entries = data.get("entries") or []
+            self._indexed_at = data.get("indexed_at")
 
-        except (OSError, ValueError):
+            # Vectors from another embedding model have another meaning
+            # (and often another length - zip() then compared half of
+            # each, quietly), so they are thrown away and rebuilt.
+            if data.get("model") != EMBED_MODEL:
+                if self._entries:
+                    print(f"[SEMANTIC] index was built with {data.get('model')}, "
+                          f"not {EMBED_MODEL} - rebuilding")
+                self._entries = []
+                self._indexed_at = None
+
+        except (OSError, ValueError, AttributeError):
             self._entries = []
 
         return self._entries
+
+    def age_seconds(self):
+        """Seconds since the index was last built or refreshed, or None."""
+
+        self._load()
+
+        try:
+            return time.time() - float(self._indexed_at)
+        except (TypeError, ValueError):
+            return None
 
     def _save(self):
 
@@ -226,6 +250,7 @@ class SemanticIndex:
         try:
             temporary.write_text(
                 json.dumps({"model": EMBED_MODEL,
+                            "indexed_at": self._indexed_at,
                             "entries": self._entries or []}),
                 encoding="utf-8",
             )
@@ -290,7 +315,8 @@ class SemanticIndex:
             for folder, dirs, files in os.walk(root):
 
                 dirs[:] = [d for d in dirs
-                           if d not in self.filesystem.SKIP_DIRS]
+                           if d not in self.filesystem.SKIP_DIRS
+                           and d.lower() not in self.filesystem.SENSITIVE_DIRS]
 
                 for name in files:
 
@@ -334,7 +360,10 @@ class SemanticIndex:
                     if not vectors:
                         # The model is missing or failed. Stopping is
                         # better than walking the whole disk producing
-                        # nothing.
+                        # nothing - but what was already read and
+                        # embedded (OCR included) is kept, not thrown away.
+                        self._entries = list(known.values())
+                        self._save()
                         return {
                             "success": False,
                             "error": "The embedding model is not available. "
@@ -384,6 +413,7 @@ class SemanticIndex:
             known.pop(key, None)
 
         self._entries = list(known.values())
+        self._indexed_at = time.time()
         self._save()
 
         return {

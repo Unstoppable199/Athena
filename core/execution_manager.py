@@ -51,6 +51,9 @@ _CONNECTIVITY_CACHE_SECONDS = 30
 
 _connectivity_cache = {"checked_at": 0.0, "online": None}
 
+# How old the document index may get before a semantic search refreshes it.
+SEMANTIC_REFRESH_SECONDS = 30 * 60
+
 
 def has_internet(force: bool = False) -> bool:
     """Whether the network is reachable, cached briefly.
@@ -97,6 +100,19 @@ def has_internet(force: bool = False) -> bool:
         if attempt == 0:
             time.sleep(0.5)
 
+    # Some campus and office networks block outbound DNS to public
+    # resolvers, or only allow web traffic through a proxy. The socket
+    # probe then reports "offline" on a working connection and every web
+    # feature is switched off, so a real HTTPS request - which honours
+    # proxy settings - gets the final say.
+    if not online:
+        try:
+            import requests
+            requests.head("https://duckduckgo.com", timeout=3)
+            online = True
+        except Exception:
+            pass
+
     _connectivity_cache["checked_at"] = now
     _connectivity_cache["online"] = online
 
@@ -138,14 +154,23 @@ class ExecutionManager:
 
         result = self.semantic.search(query)
 
-        if result.get("needs_index"):
+        # The index used to be built once and never again: new documents
+        # were never found and deleted ones kept being quoted. A refresh is
+        # incremental - unchanged files cost a stat() each - so it is run
+        # when the index is more than half an hour old.
+        age = self.semantic.age_seconds()
+        stale = not result.get("needs_index") and (age is None or age > SEMANTIC_REFRESH_SECONDS)
 
-            print("[SEMANTIC] no index yet -> building one")
+        if result.get("needs_index") or stale:
+
+            print("[SEMANTIC] " + ("no index yet -> building one" if not stale
+                                   else "index is stale -> refreshing"))
 
             built = self.semantic.index()
 
             if not built.get("success"):
-                return built
+                # A failed refresh still leaves the old index to search.
+                return result if stale else built
 
             print(f"[SEMANTIC] indexed {built['indexed']} document(s)")
 
@@ -315,7 +340,11 @@ class ExecutionManager:
 
         print(f"[FALLBACK] '{path}' is a name, not a path -> filesystem.search")
 
-        result = self.filesystem.search(path)
+        # Only a read needs the contents. Checking whether a file exists,
+        # or how big it is, used to read the whole thing into the prompt.
+        result = self.filesystem.search(
+            path, read_match=(tool == "filesystem.read")
+        )
 
         if isinstance(result, dict):
             result["fell_back_from"] = tool
@@ -667,6 +696,16 @@ class ExecutionManager:
             # try to read a list of pages as a weather reading.
             if isinstance(result, dict) and result.get("fell_back_to"):
                 step["type"] = result["fell_back_to"]
+
+                # Relabelled as a web search, it needs a web search's
+                # arguments: replaying it later with {"location": ...}
+                # failed with "A web search query was not provided."
+                queries = result.get("queries") or []
+                if result["fell_back_to"] == "web.search" and queries:
+                    step["args"] = {"query": queries[0], "queries": list(queries),
+                                    "category": step.get("args", {}).get("category", "general")}
+                elif result["fell_back_to"] == "filesystem.search":
+                    step["args"] = {"name": step.get("args", {}).get("path", "")}
 
             results.append(result)
 

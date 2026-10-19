@@ -426,10 +426,15 @@ def looks_arithmetic(message: str) -> bool:
     return bool(_QUANTITY_QUESTION.search(text) and _HAS_NUMBER.search(text))
 
 
+# Only questions about NOW. The earlier pattern matched any "what
+# year/day/date/time", so "what year did world war 2 end" was answered
+# "It is 2026.", and "what time does the bank close" read the clock.
 _CURRENT_DATETIME_REQUEST = re.compile(
-    r"\b(?:what(?:'?s|s| is)?|tell me|give me|check)\s+"
-    r"(?:the\s+)?(?:current\s+)?(?:time|date|day|year)\b"
-    r"|\bwhat\s+time\s+is\s+it\b"
+    r"\bwhat\s+(?:time|day|date|year)\s+is\s+it\b"
+    r"|\bwhat\s+day\s+(?:of\s+the\s+week\s+)?is\s+(?:it|today)\b"
+    r"|\b(?:what(?:'?s|s| is)|tell\s+me|give\s+me|check)\s+(?:the\s+)?(?:current\s+)?"
+    r"(?:time|date|day|year)(?:\s+(?:now|today|right\s+now|currently))?"
+    r"(?:\s+(?:in|at|for)\s+[\w\s,.'-]{1,40})?\s*[?.!]*$"
     r"|\b(?:current|today'?s?)\s+(?:time|date|day|year)\b",
     re.IGNORECASE,
 )
@@ -683,14 +688,19 @@ def names_a_file(message: str) -> bool:
 # earlier exchange, simply repeated its last answer - so "Hi" returned
 # a reference number. Anchored to the whole message, so "hi, what is
 # the reference number" is unaffected.
-_SMALL_TALK = re.compile(
-    r"^\s*(?:"
-    r"hi|hey|hello|yo|hiya|sup|greetings"
-    r"|thanks|thank\s+you|thx|ty|cheers"
+_SMALL_TALK_WORD = (
+    r"(?:hi|hey|hello|yo|hiya|sup|greetings"
+    r"|thanks|thank\s+you|thx|ty|cheers|a\s+lot|so\s+much|very\s+much"
     r"|ok|okay|k|kk|cool|nice|great|awesome|perfect|got\s+it|understood"
+    r"|lol|haha|wow|alright|sure|yep|yes|fine"
     r"|bye|goodbye|see\s+ya|good\s+(?:morning|afternoon|evening|night)"
-    r"|how\s+are\s+you|how'?s\s+it\s+going|what'?s\s+up"
-    r")[\s!.,?]*$",
+    r"|how\s+are\s+you|how'?s\s+it\s+going|what'?s\s+up)"
+)
+# A run of them counts too: "ok thanks", "cool thanks", "lol nice" were
+# each two pleasantries, matched nothing, and were sent back to the
+# planner as if they continued the last lookup.
+_SMALL_TALK = re.compile(
+    rf"^\s*{_SMALL_TALK_WORD}(?:[\s!.,?]+{_SMALL_TALK_WORD})*[\s!.,?]*$",
     re.IGNORECASE,
 )
 
@@ -841,7 +851,9 @@ _ORDINAL_RE = re.compile(
 # essentially just that number ("2", "the 2nd", "number 3", "#3") -
 # so "the first 3 lines" is not mistaken for picking file 3.
 _EXPLICIT_NUMBER_RE = re.compile(
-    r"\b(?:number|option|file|#)\s*(\d{1,2})\b",
+    # "#" outside the \b group: there is no word boundary before a "#",
+    # so "#3" never matched although it was meant to.
+    r"(?:\b(?:number|option|file)|#)\s*(\d{1,2})\b",
     re.IGNORECASE,
 )
 
@@ -864,6 +876,10 @@ def _fuzzy_ordinal(text: str):
     for token in re.findall(r"[a-z]+", text.lower()):
 
         if len(token) < 4:
+            continue
+
+        # "seconds" is a word of its own, not a typo for "second".
+        if token.endswith("s") and token[:-1] in _ORDINAL_WORDS:
             continue
 
         match = difflib.get_close_matches(
@@ -909,11 +925,21 @@ _LIVE_CHALLENGE = re.compile(
     re.IGNORECASE,
 )
 
+# "No, I meant Mumbai", "no I meant 25%" - any "meant X" changes the
+# question. Only "meant in/at/for X" used to count, so "no, I meant
+# Mumbai" replayed the Delhi lookup unchanged.
 _LIVE_SUBJECT_CORRECTION = re.compile(
-    r"^\s*(?:nah|no|wait)[,\s]+(?:i\s+)?mean(?:t)?\s+"
-    r"(?:in|at|for)\s+\S+",
+    r"^\s*(?:nah|no|wait|sorry)[,\s]+(?:i\s+)?mean(?:t)?\s+\S+",
     re.IGNORECASE,
 )
+
+# Capitalised words that start or fill a challenge without naming a new
+# subject ("No, really?", "Are you sure? It said 45").
+_CHALLENGE_FILLER = {
+    "no", "nah", "but", "wait", "really", "are", "you", "sure", "it",
+    "is", "isn't", "isnt", "was", "wasn't", "wasnt", "i", "the", "that",
+    "this", "could", "thought", "said", "what", "about", "how", "ok",
+}
 
 
 def challenges_last_lookup(state, message: str) -> bool:
@@ -927,6 +953,28 @@ def challenges_last_lookup(state, message: str) -> bool:
     # again; only a real challenge such as "isn't it 45 degrees?"
     # should rerun the same request unchanged.
     if _LIVE_SUBJECT_CORRECTION.match(text):
+        return False
+
+    # "No, Mumbai", "wait, what about Paris?", "but in London?" open like
+    # a challenge but move to a new subject: replaying the old lookup
+    # answered Delhi again. What follows the opening word decides.
+    rest = re.sub(_LIVE_CHALLENGE.pattern, "", text, count=1, flags=re.IGNORECASE)
+    rest = rest.lstrip(" ,.!?")
+
+    if _CONTINUES.match(rest):
+        return False
+
+    previous_args = json.dumps(
+        [step.get("args", {}) for step in getattr(state, "last_capability_steps", None) or []],
+        default=str,
+    ).casefold()
+    new_names = [
+        word for word in re.findall(r"\b[A-Z][a-zA-Z'.-]{2,}\b", rest)
+        if word.casefold() not in _CHALLENGE_FILLER
+        and word.casefold() not in previous_args
+    ]
+
+    if new_names:
         return False
 
     return bool(
@@ -957,6 +1005,10 @@ def continues_a_lookup(state, message: str) -> bool:
         return False
 
     text = (message or "").strip()
+
+    # "ok thanks" after a lookup is the end of it, not a follow-up.
+    if _SMALL_TALK.match(text):
+        return False
 
     # A correction or challenge after live data must be checked against
     # the source again. Sending it to chat lets the model agree with a
@@ -1082,6 +1134,42 @@ def names_a_new_subject(message: str) -> bool:
     )
 
 
+_CHOICE_WORDS = re.compile(r"\b(?:one|file|option|number)\b|#\s*\d", re.IGNORECASE)
+
+# Instructions about the file being chosen ("show me the first 3 lines",
+# "open the second") - as opposed to questions about something else.
+_CHOICE_ACTION = re.compile(
+    r"^\s*(?:please\s+)?(?:show|open|read|summari[sz]e|display|use|pick|choose|"
+    r"select|take|load|go\s+with)\b",
+    re.IGNORECASE,
+)
+
+
+def looks_like_a_choice(message: str) -> bool:
+    """Whether a reply could be picking one of the files we listed.
+
+    Very short replies, or ones that say "one", "file", "option" or
+    "number". Anything else is a new message: "who won the first world
+    cup" was read as choosing file 1, "what was the final score" as the
+    last file, and "give me a few seconds" as file 2.
+    """
+
+    text = (message or "").strip()
+    words = text.split()
+
+    if not words or _SMALL_TALK.match(text):
+        return False
+
+    if _CHOICE_WORDS.search(text) or _CHOICE_ACTION.match(text):
+        return True
+
+    return (
+        len(words) <= 3
+        and not _QUESTION_START.match(text)
+        and not _IMPERATIVE_START.match(text)
+    )
+
+
 def resolve_pending_file_selection(state, message: str):
     """Resolve an ordinal reply against the file matches we actually
     showed the user on the previous turn.
@@ -1102,7 +1190,7 @@ def resolve_pending_file_selection(state, message: str):
 
     text = re.sub(r"\s+", " ", (message or "").strip())
 
-    if not text:
+    if not text or not looks_like_a_choice(text):
         return None
 
     def _at(position):
@@ -1516,7 +1604,7 @@ Return the correct route as JSON."""
                 # what was decided here, rather than working it out
                 # again.
                 route = "calculate"
-        else:
+        elif decision == "NEEDS_LOOKUP":
             # CALCULATE and NEEDS_LOOKUP both go to the planner. They
             # are separate answers because the distinction is one the
             # model can make reliably and a word list cannot: "what is
@@ -1524,6 +1612,12 @@ Return the correct route as JSON."""
             # vocabulary entirely, and only one of them has to be
             # worked out.
             route = "capability"
+        else:
+            # Truncated or malformed router output. This used to fall
+            # through to "capability" - skipping the review and handing
+            # the planner every tool. Ordinary chat is the safe default.
+            print(f"[ROUTER] unreadable decision {decision!r} -> chat")
+            route = "chat"
 
         print("[ROUTER DECISION]:", route)
 

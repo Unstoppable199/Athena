@@ -55,10 +55,14 @@ def _run(args, timeout=10):
 
     try:
         return subprocess.run(
-            args, capture_output=True, text=True, timeout=timeout,
+            args, capture_output=True, timeout=timeout,
+            # Decoded leniently: with Python 3.15's UTF-8 default, a tool
+            # printing in the console's code page would otherwise raise
+            # UnicodeDecodeError out of hardware detection.
+            encoding="utf-8", errors="replace",
             creationflags=_NO_WINDOW,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
+        ).stdout or ""
+    except (OSError, subprocess.SubprocessError, ValueError):
         return ""
 
 
@@ -92,7 +96,7 @@ def parse_nvidia_csv(text: str) -> list:
 
     gpus = []
 
-    for line in (text or "").strip().splitlines():
+    for index, line in enumerate((text or "").strip().splitlines()):
         parts = [part.strip() for part in line.split(",")]
 
         if len(parts) < 2:
@@ -103,7 +107,10 @@ def parse_nvidia_csv(text: str) -> list:
         except ValueError:
             vram = None
 
-        gpus.append(_gpu(parts[0], "nvidia", vram, shared=False))
+        gpu = _gpu(parts[0], "nvidia", vram, shared=False)
+        # nvidia-smi's own numbering, for asking about this card later.
+        gpu["index"] = index
+        gpus.append(gpu)
 
     return gpus
 
@@ -434,7 +441,9 @@ def free_vram_gb():
         return None
 
     if primary["vendor"] == "nvidia":
-        first = _run(["nvidia-smi", "--query-gpu=memory.free",
+        # The card the cap applies to, not simply the first one listed.
+        first = _run(["nvidia-smi", f"--id={primary.get('index', 0)}",
+                      "--query-gpu=memory.free",
                       "--format=csv,noheader,nounits"]).strip().splitlines()
         try:
             return float(first[0]) / 1024 if first else None

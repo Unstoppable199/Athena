@@ -224,10 +224,9 @@ If, after applying this, no source clearly reports a genuine
 current reading, say so plainly rather than presenting forecast
 highs as if they were live conditions.
 """ + _STYLE_BLOCK + """
-Snippet text is shown for context only and has no sentence IDs -
-you cannot cite it as evidence. Only tagged sentences from Content
-can go in "evidence". Among tagged sentences, prefer the clearest,
-most directly stated one available across all results.
+Snippets and Content are both tagged with sentence IDs, and either
+can be cited in "evidence" by its ID. Among tagged sentences, prefer
+the clearest, most directly stated one available across all results.
 """
 
 

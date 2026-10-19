@@ -238,7 +238,12 @@
     }
   }
 
-  loadModes();
+  /* Awaited before the conversation is reopened (see the end of this
+     file). Run side by side, a mode switch at startup held the server
+     while the reopen ran, and the window came up empty while the server
+     still had the old conversation loaded - so the next answer used
+     context the user couldn't see. */
+  const modesReady = loadModes();
 
 
   /* ---------------------------------------------------------------
@@ -432,6 +437,8 @@
     sessionTokens = 0;
     sessionTokensEl.textContent = "0";
     resetFlow();
+    /* Not left in the "working" view from the previous conversation. */
+    setFlowMode("idle");
   }
 
   /* The suggestion buttons need no rewiring - they are handled by a
@@ -586,7 +593,15 @@
     hideToast();
 
     fetch("/conversations/" + encodeURIComponent(id), { method: "DELETE" })
-      .then(() => fetch("/conversations"))
+      .then((r) => r.json())
+      .then((result) => {
+        /* Refused while a reply runs: the conversation is still there,
+           and the list is redrawn below to show it again. */
+        if (!result.ok) {
+          alert("That conversation couldn't be deleted right now. Try again once Athena has finished replying.");
+        }
+        return fetch("/conversations");
+      })
       .then((r) => r.json())
       .then((data) => {
         /* Deleting the open conversation leaves the server on a fresh
@@ -678,6 +693,8 @@
   document.addEventListener("click", (e) => {
     if (historyPanel.hidden) return;
     if (historyPanel.contains(e.target) || historyToggle.contains(e.target)) return;
+    /* The undo bar is outside the panel; clicking Undo closed it. */
+    if (toast.contains(e.target)) return;
     showHistory(false);
   });
 
@@ -838,6 +855,9 @@
   document.addEventListener("click", (e) => {
     if (limitsPanel.hidden) return;
     if (limitsPanel.contains(e.target) || limitsToggle.contains(e.target)) return;
+    /* The Ultra notice's Limits button opened this panel, and the same
+       click then closed it again on its way past. */
+    if (toast.contains(e.target)) return;
     showLimits(false);
   });
 
@@ -998,7 +1018,10 @@
         meta.appendChild(s);
       });
 
-      if (who === "athena") {
+      /* Not on "Stopped." or an error: those turns were never saved,
+         so redo took back the PREVIOUS answer instead and asked that
+         question again under the wrong one. */
+      if (who === "athena" && !opts.stopped && !opts.error) {
         const again = document.createElement("button");
         again.className = "redo";
         again.type = "button";
@@ -1565,7 +1588,12 @@
       if (!res.ok) return;
 
       const data = await res.json();
-      const el = thinkingRow && thinkingRow.querySelector(".stage");
+
+      /* The reply arrived while this poll was in flight. Lighting the
+         diagram now would show work as still running. */
+      if (!thinkingRow) return;
+
+      const el = thinkingRow.querySelector(".stage");
 
       if (el && data.stage && data.stage !== "idle") {
         el.textContent = data.stage;
@@ -1883,4 +1911,41 @@
      than in most programs: Athena restarts on every code change, and
      coming back to a blank window each time would make the history
      feel like an archive rather than somewhere work continues. */
-  restoreLastConversation();
+  modesReady.finally(resumeOrRestore);
+
+  /* After a reload mid-reply the page used to look idle: no stop
+     button, Escape did nothing, and the reopen failed because the turn
+     still held the server. An Ultra answer could run on for hours with
+     no way to stop it. If a reply is running, the page re-attaches to
+     it - stage, timer and Stop all work - and reopens the conversation
+     once it is done. */
+  async function resumeOrRestore() {
+    let status = null;
+
+    try {
+      status = await (await fetch("/status")).json();
+    } catch (err) {
+      /* Fall through to an ordinary restore. */
+    }
+
+    if (!status || !status.stage || status.stage === "idle") {
+      restoreLastConversation();
+      return;
+    }
+
+    setAnswering(true);
+    startThinking();
+
+    const wait = setInterval(async () => {
+      try {
+        const now = await (await fetch("/status")).json();
+        if (now.stage && now.stage !== "idle") return;
+      } catch (err) {
+        return;
+      }
+      clearInterval(wait);
+      stopThinking();
+      setAnswering(false);
+      restoreLastConversation();
+    }, 2000);
+  }

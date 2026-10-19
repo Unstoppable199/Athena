@@ -55,7 +55,10 @@ def _stop_models():
     """
 
     try:
-        from core import web_app
+        # Only if it was loaded. Importing it here after a failed start
+        # built a whole second Agent - and warmed up a model - on the way
+        # out.
+        web_app = sys.modules.get("core.web_app")
 
         agent = getattr(web_app, "agent", None)
 
@@ -195,7 +198,10 @@ def run_web():
         uvicorn.run(
             "core.web_app:app",
             host=ATHENA_HOST,
-            port=ATHENA_PORT
+            port=ATHENA_PORT,
+            # The page polls /status twice a second; logging every poll
+            # buried everything useful and grew the log without end.
+            access_log=False,
         )
 
     except KeyboardInterrupt:

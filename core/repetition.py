@@ -49,15 +49,29 @@ def collapse_repeats(text: str):
     # Units of comparison: each non-empty line, with any label-only line
     # ("Line 3:") attached to the line it introduces. Compared line by
     # line, the labels shifted every block out of step with the next.
+    #
+    # Code never collapses: three closing braces or "</div>" lines in a
+    # row are structure, not a loop. Lines inside a ``` fence, indented
+    # lines, and single-token lines ("}", "</div>", "end") each get a
+    # key that matches nothing. The loops this is for are sentences.
     units = []
     pending = []
+    in_fence = False
     for i, line in enumerate(lines):
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            units.append(([i], object()))
+            continue
         if not line.strip():
             continue
         pending.append(i)
-        if _key(line):
-            units.append((pending, _key(line)))
-            pending = []
+        key = _key(line)
+        if not key:
+            continue
+        if in_fence or line[:1] in (" ", "\t") or " " not in key:
+            key = object()
+        units.append((pending, key))
+        pending = []
     if pending:
         units.append((pending, ""))
 

@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -35,9 +36,18 @@ TITLE_LIMIT = 60
 
 
 def _slug(text: str) -> str:
-    """A filename-safe fragment, for readability in the folder."""
+    """A filename-safe fragment, for readability in the folder.
 
-    text = re.sub(r"[^\w\s-]", "", text or "").strip().lower()
+    ASCII only. A regex word character also matches "é", Devanagari and Chinese, so
+    a first message like "Résumé help" made an id that _SAFE_ID then
+    refused - and every save of that conversation failed, silently, for
+    as long as it lasted. Accents are folded ("Résumé" -> "resume") and
+    anything else is dropped; the timestamp alone is a valid id.
+    """
+
+    text = unicodedata.normalize("NFKD", text or "")
+    text = text.encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"[^a-z0-9\s-]", "", text.lower()).strip()
     text = re.sub(r"[\s_-]+", "-", text)
 
     return text[:40].strip("-")
@@ -113,6 +123,9 @@ class Conversation:
 
     @classmethod
     def from_dict(cls, data: dict) -> "Conversation":
+        if not isinstance(data, dict):
+            raise ValueError("A conversation file must hold a JSON object.")
+
         return cls(
             id=str(data.get("id") or ""),
             title=data.get("title") or UNTITLED,
@@ -181,6 +194,9 @@ class ConversationStore:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
+                continue
+
+            if not isinstance(data, dict):
                 continue
 
             entries.append({
@@ -295,7 +311,7 @@ class ConversationStore:
                 json.loads(path.read_text(encoding="utf-8"))
             )
 
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, TypeError) as error:
             # A corrupt file should cost that one conversation, not the
             # ability to open Athena.
             print(f"[STORE] could not read {conversation_id}: {error}")
@@ -342,17 +358,28 @@ class ConversationStore:
         """Remove one conversation. True if there was one to remove."""
 
         try:
-            self._path(conversation_id).unlink()
-
-            entries = [
-                item for item in self._read_index()
-                if item.get("id") != conversation_id
-            ]
-            self._write_index(entries)
-            return True
-
-        except (OSError, ValueError):
+            path = self._path(conversation_id)
+        except ValueError:
             return False
+
+        existed = path.exists()
+
+        try:
+            path.unlink(missing_ok=True)
+
+            # Always taken out of the index: an entry whose file is already
+            # gone used to stay in the sidebar, impossible to delete.
+            index = self._read_index()
+            entries = [item for item in index if item.get("id") != conversation_id]
+            listed = len(entries) != len(index)
+
+            if listed:
+                self._write_index(entries)
+
+        except OSError:
+            return False
+
+        return existed or listed
 
     def most_recent_id(self):
         """The conversation to reopen on startup, if there is one."""

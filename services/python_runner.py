@@ -4,14 +4,38 @@ Python Runner.
 Executes Python files and captures the results.
 """
 
+import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 
 class PythonRunnerService:
 
     TIMEOUT = 30
+
+    # Output kept per stream. A generated loop that prints forever used to
+    # be captured in full - gigabytes in 30 seconds - and even ordinary
+    # large output went straight into the next prompt.
+    MAX_OUTPUT_BYTES = 200_000
+
+    @staticmethod
+    def _drain(stream, kept: list, total: list, limit: int):
+        """Read a pipe to the end, keeping only the first `limit` bytes.
+
+        The rest is read and thrown away rather than left in the pipe,
+        where it would fill the buffer and stall the child process.
+        """
+
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            room = limit - total[0]
+            if room > 0:
+                kept.append(chunk[:room])
+            total[0] += len(chunk)
 
     def run(self, path: str):
 
@@ -40,30 +64,68 @@ class PythonRunnerService:
                     "error": "Not a Python file."
                 }
 
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    str(file)
-                ],
-                capture_output=True,
-                text=True,
-                timeout=self.TIMEOUT
+            # UTF-8 both ways. On Windows a child printing "₹" crashed with
+            # UnicodeEncodeError, and "25°C ✓" came back as "25Â°C âœ“".
+            env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+
+            process = subprocess.Popen(
+                [sys.executable, str(file)],
+                # No console to read from: input() fails at once instead of
+                # waiting on Athena's terminal until the timeout.
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                # Relative paths in the script mean its own folder, not
+                # Athena's project - a cleanup script run from here could
+                # otherwise delete Athena's files.
+                cwd=str(file.parent),
+                env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+
+            streams = {}
+            readers = []
+
+            for name, pipe in (("stdout", process.stdout), ("stderr", process.stderr)):
+                kept, total = [], [0]
+                streams[name] = (kept, total)
+                reader = threading.Thread(
+                    target=self._drain,
+                    args=(pipe, kept, total, self.MAX_OUTPUT_BYTES),
+                    daemon=True,
+                )
+                reader.start()
+                readers.append(reader)
+
+            try:
+                return_code = process.wait(timeout=self.TIMEOUT)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                for reader in readers:
+                    reader.join(timeout=5)
+                return {
+                    "success": False,
+                    "error": "Execution timed out."
+                }
+
+            for reader in readers:
+                reader.join(timeout=5)
+
+            def text(name):
+                kept, total = streams[name]
+                out = b"".join(kept).decode("utf-8", errors="replace")
+                if total[0] > self.MAX_OUTPUT_BYTES:
+                    out += f"\n[... output truncated: {total[0]:,} bytes in total]"
+                return out
 
             return {
                 "success": True,
                 "data": {
-                    "stdout": result.stdout,
-                    "stderr": result.stderr,
-                    "return_code": result.returncode
+                    "stdout": text("stdout"),
+                    "stderr": text("stderr"),
+                    "return_code": return_code
                 }
-            }
-
-        except subprocess.TimeoutExpired:
-
-            return {
-                "success": False,
-                "error": "Execution timed out."
             }
 
         except Exception as e:

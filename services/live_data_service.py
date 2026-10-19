@@ -47,8 +47,14 @@ def _get_json(url, params=None, headers=None):
                 url,
                 params=params,
                 headers=headers,
-                timeout=_TIMEOUT,
+                # A short connect timeout: an unreachable host fails in
+                # seconds, while a slow answer still gets the full wait.
+                # Two attempts at (10, 10) made weather take up to 80s
+                # before falling back to a web search.
+                timeout=(4, _TIMEOUT),
             )
+            # An error page is not data; it used to be parsed as if it were.
+            response.raise_for_status()
             return response.json()
 
         except Exception as error:

@@ -4,8 +4,12 @@ Filesystem service.
 All filesystem access goes through this service.
 """
 
+import codecs
 import io
+import math
 import shutil
+import time
+import zipfile
 from pathlib import Path
 
 from pypdf import PdfReader
@@ -118,22 +122,53 @@ class FilesystemService:
     # scanned document is capped rather than left to run for minutes.
     OCR_MAX_PAGES = 20
 
+    # Images OCR'd from one Office file, and the most pixels a rendered
+    # page may have: 25 MP is A4 at 300 DPI with room to spare, where an A0
+    # drawing at 300 DPI would be ~140 MP and close to a gigabyte.
+    OCR_MAX_IMAGES = 20
+    OCR_MAX_PIXELS = 25_000_000
+
     # Folders to skip during search - noisy, huge, or irrelevant
     SKIP_DIRS = {
         "AppData", ".git", "node_modules", "__pycache__",
         ".venv", "venv", "$RECYCLE.BIN", "System Volume Information",
-        ".cache"
+        ".cache", "site-packages", "anaconda3", "miniconda3", ".conda",
+        ".gradle", ".m2", ".nuget", ".cargo", ".rustup", ".npm",
+        "OneDrive", "build", "target", "dist",
     }
+
+    # A name search walks the home folder; on a big disk with no match it
+    # could otherwise run for minutes while every other request waits.
+    SEARCH_SECONDS = 20
+    SEARCH_MAX_DIRS = 200_000
 
     # Secrets are not ordinary documents. Athena searches a user's home
     # directory, so reading one into a model prompt by accident would be a
     # much worse failure than refusing a legitimate edge case. The public
-    # .env.example remains readable because it contains placeholders only.
+    # example and template env files stay readable: placeholders only.
     SENSITIVE_NAMES = {
-        ".env", ".npmrc", ".pypirc", ".netrc",
-        "id_rsa", "id_ed25519", "credentials.json", "secrets.json",
+        ".env", ".envrc", ".npmrc", ".pypirc", ".netrc", "_netrc",
+        ".pgpass", ".git-credentials", ".htpasswd",
+        "credentials", "credentials.json", "secrets.json",
+        "terraform.tfstate", "terraform.tfstate.backup", "wallet.dat",
     }
-    SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".jks"}
+    SENSITIVE_SUFFIXES = {
+        ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore",
+        ".ppk", ".kdbx", ".ovpn", ".tfstate",
+    }
+    PUBLIC_ENV_FILES = {".env.example", ".env.sample", ".env.template"}
+
+    # Whole folders that hold keys and tokens: nothing inside is read,
+    # and search does not go in.
+    SENSITIVE_DIRS = {
+        ".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker",
+        ".password-store",
+    }
+    # The same for these subfolders of .config.
+    SENSITIVE_CONFIG_DIRS = {"gh", "gcloud"}
+
+    _SSH_KEY = re.compile(r"^id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?(?:\.(?!pub$)\w+)?$")
+    _CLOUD_KEY = re.compile(r"^(?:client_secret|service[-_]?account).*\.json$")
 
     @classmethod
     def _is_sensitive(cls, file: Path) -> bool:
@@ -142,15 +177,65 @@ class FilesystemService:
         if name in cls.SENSITIVE_NAMES:
             return True
 
-        if name.startswith(".env.") and name != ".env.example":
+        if name in cls.PUBLIC_ENV_FILES:
+            return False
+
+        # .env.local, .env.production, prod.env, staging.env ...
+        if name.startswith(".env.") or name.endswith(".env"):
             return True
 
-        return file.suffix.lower() in cls.SENSITIVE_SUFFIXES
+        if cls._SSH_KEY.match(name) or cls._CLOUD_KEY.match(name):
+            return True
+
+        if file.suffix.lower() in cls.SENSITIVE_SUFFIXES:
+            return True
+
+        parts = [part.lower() for part in file.parts[:-1]]
+
+        if any(part in cls.SENSITIVE_DIRS for part in parts):
+            return True
+
+        return any(
+            first == ".config" and second in cls.SENSITIVE_CONFIG_DIRS
+            for first, second in zip(parts, parts[1:])
+        )
+
+    @staticmethod
+    def _network_path(path) -> bool:
+        """Whether a path points at another machine.
+
+        Opening a UNC path (two leading slashes, server, share) makes
+        Windows connect to that server and offer the user's login hash,
+        so a path the model was steered into writing could leak it.
+        Local paths only.
+        """
+
+        return str(path).strip().startswith(("\\\\", "//"))
+
+    def _local_file(self, path):
+        """(the real absolute path, None) or (None, an error result).
+
+        Resolving undoes every alias Windows accepts for the same file - a
+        trailing dot or space, an 8.3 short name like CREDEN~1.JSO, a
+        "::$DATA" stream suffix, a symlink - so the sensitive-file check
+        sees the true name rather than whatever was typed.
+        """
+
+        if self._network_path(path):
+            return None, {
+                "success": False,
+                "error": "Athena only reads files on this computer, not network paths.",
+            }
+
+        try:
+            return Path(path).resolve(strict=True), None
+        except (OSError, RuntimeError):
+            return None, {"success": False, "error": "File does not exist."}
 
     def _normalize(self, text: str) -> str:
         return re.sub(r"[\s_-]+", "", text.lower())
 
-    def search(self, name: str, max_results: int = 10):
+    def search(self, name: str, max_results: int = 10, read_match: bool = True):
 
         try:
 
@@ -165,14 +250,28 @@ class FilesystemService:
             home = Path.home()
 
             matches = []
+            deadline = time.monotonic() + self.SEARCH_SECONDS
+            walked = 0
+            timed_out = False
 
             for root, dirs, files in os.walk(home):
 
-                dirs[:] = [d for d in dirs if d not in self.SKIP_DIRS]
+                walked += 1
+                if walked > self.SEARCH_MAX_DIRS or time.monotonic() > deadline:
+                    timed_out = True
+                    break
+
+                in_config = Path(root).name.lower() == ".config"
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in self.SKIP_DIRS
+                    and d.lower() not in self.SENSITIVE_DIRS
+                    and not (in_config and d.lower() in self.SENSITIVE_CONFIG_DIRS)
+                ]
 
                 for filename in files:
 
-                    if self._is_sensitive(Path(filename)):
+                    if self._is_sensitive(Path(root) / filename):
                         continue
 
                     if query in self._normalize(filename):
@@ -189,7 +288,12 @@ class FilesystemService:
 
                 return {
                     "success": False,
-                    "error": f"No file found matching '{name}'."
+                    "error": (
+                        f"No file found matching '{name}' in the time allowed. "
+                        f"Giving its folder would make it quicker to find."
+                        if timed_out else
+                        f"No file found matching '{name}'."
+                    )
                 }
 
             if len(matches) > 1:
@@ -207,6 +311,14 @@ class FilesystemService:
                         f"Which one did you mean?"
                     ),
                     "matches": [str(m) for m in matches]
+                }
+
+            # "Is there a file called X" needs the path, not the contents.
+            if not read_match:
+                return {
+                    "success": True,
+                    "data": str(matches[0]),
+                    "resolved_path": str(matches[0]),
                 }
 
             result = self.read(str(matches[0]))
@@ -267,6 +379,12 @@ class FilesystemService:
 
         try:
 
+            if self._network_path(path):
+                return {
+                    "success": False,
+                    "error": "Athena only checks paths on this computer, not network paths.",
+                }
+
             return {
                 "success": True,
                 "data": Path(path).exists()
@@ -283,14 +401,10 @@ class FilesystemService:
 
         try:
 
-            file = Path(path)
+            file, refused = self._local_file(path)
 
-            if not file.exists():
-
-                return {
-                    "success": False,
-                    "error": "File does not exist."
-                }
+            if refused:
+                return refused
 
             if not file.is_file():
 
@@ -327,6 +441,11 @@ class FilesystemService:
                     "error": f"File is too large ({size} bytes)."
                 }
 
+            if suffix in self.ZIP_DOCUMENTS:
+                bomb = self._zip_bomb(file)
+                if bomb:
+                    return {"success": False, "error": bomb}
+
             if suffix == ".pdf":
                 text = self._read_pdf(file)
 
@@ -347,18 +466,13 @@ class FilesystemService:
 
             else:
 
-                raw = file.read_bytes()
+                text = self._decode_text(file.read_bytes())
 
-                try:
-                    text = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    text = raw.decode("utf-8", errors="replace")
-                    replaced_ratio = text.count("\ufffd") / max(len(text), 1)
-                    if replaced_ratio > 0.05:
-                        return {
-                            "success": False,
-                            "error": f"'{file.name}' doesn't appear to be a readable text file."
-                        }
+                if text is None:
+                    return {
+                        "success": False,
+                        "error": f"'{file.name}' doesn't appear to be a readable text file."
+                    }
 
             # A PDF of scanned pages parses fine and yields no text at
             # all. Passed on as an empty success, that reached the user
@@ -388,6 +502,71 @@ class FilesystemService:
                 "success": False,
                 "error": str(e)
             }
+
+    @staticmethod
+    def _decode_text(raw: bytes):
+        """Text from raw bytes, or None if they are not text.
+
+        Byte-order marks are honoured first: Notepad's "Unicode" and
+        PowerShell 5.1's > both write UTF-16, which the UTF-8 decoder
+        accepts - every other byte is NUL - so it came back as "success"
+        with a NUL between each letter. A UTF-8 BOM is dropped so a CSV's
+        first header does not start with an invisible character.
+        """
+
+        if raw.startswith(codecs.BOM_UTF8):
+            return raw[len(codecs.BOM_UTF8):].decode("utf-8", errors="replace")
+
+        if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            return raw.decode("utf-16", errors="replace")
+
+        sample = raw[:8192]
+
+        if b"\x00" in sample:
+            # UTF-16 without a BOM: one half of the bytes is almost all NUL.
+            half = max(len(sample) // 2, 1)
+            if sample[1::2].count(0) > 0.4 * half:
+                return raw.decode("utf-16-le", errors="replace")
+            if sample[0::2].count(0) > 0.4 * half:
+                return raw.decode("utf-16-be", errors="replace")
+            return None
+
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("utf-8", errors="replace")
+            if text.count("\ufffd") / max(len(text), 1) > 0.05:
+                return None
+            return text
+
+    # Office files are zip archives, and MAX_FILE_SIZE only limits the
+    # compressed size: a 239 KB .docx can unpack to a 210 MB document.xml.
+    ZIP_DOCUMENTS = {".docx", ".xlsx", ".pptx"}
+    ZIP_MAX_TOTAL = 256 * 1024 * 1024
+    ZIP_MAX_RATIO = 100
+
+    @classmethod
+    def _zip_bomb(cls, file: Path):
+        """A reason to refuse an Office file before parsing it, or None."""
+
+        try:
+            with zipfile.ZipFile(file) as archive:
+                members = archive.infolist()
+        except zipfile.BadZipFile:
+            return f"'{file.name}' is damaged or isn't really an Office file."
+
+        total = sum(member.file_size for member in members)
+
+        if total > cls.ZIP_MAX_TOTAL:
+            return f"'{file.name}' unpacks to {total // 2**20} MB, too large to read safely."
+
+        for member in members:
+            if (member.file_size > 10 * 2**20
+                    and member.file_size > cls.ZIP_MAX_RATIO * max(member.compress_size, 1)):
+                return (f"'{file.name}' contains a part that unpacks suspiciously "
+                        f"large, so it wasn't read.")
+
+        return None
 
     def _read_pdf(self, file: Path) -> str:
         """Text layer first, OCR for whatever it doesn't cover.
@@ -436,6 +615,10 @@ class FilesystemService:
         results = {}
         remaining = []
 
+        # Both passes share the page cap, so a 400-page scan costs at most
+        # OCR_MAX_PAGES pages of recognition, not minutes of it.
+        indexes = list(indexes)[:self.OCR_MAX_PAGES]
+
         try:
             reader = PdfReader(str(file))
 
@@ -483,7 +666,12 @@ class FilesystemService:
 
                 try:
                     page = document[index]
-                    bitmap = page.render(scale=self.OCR_RENDER_DPI / 72)
+                    width, height = page.get_size()
+                    scale = min(
+                        self.OCR_RENDER_DPI / 72,
+                        math.sqrt(self.OCR_MAX_PIXELS / max(width * height, 1)),
+                    )
+                    bitmap = page.render(scale=scale)
                     image = bitmap.to_pil()
                     results[index] = _ocr(image)
 
@@ -512,8 +700,8 @@ class FilesystemService:
 
         return results
 
-    @staticmethod
-    def _ocr_embedded_parts(package) -> str:
+    @classmethod
+    def _ocr_embedded_parts(cls, package) -> str:
         """OCR every image stored inside an Office file.
 
         A receipt or screenshot pasted into a document is invisible to
@@ -528,6 +716,10 @@ class FilesystemService:
 
                 if "image" not in getattr(part, "content_type", ""):
                     continue
+
+                if len(found) >= cls.OCR_MAX_IMAGES:
+                    print(f"[OCR] stopped after {cls.OCR_MAX_IMAGES} embedded images")
+                    break
 
                 text = _ocr_bytes(part.blob)
 
@@ -560,40 +752,99 @@ class FilesystemService:
 
         return f"{text}\n\n{images}".strip() if images else text
 
+    # A sheet's reported size can be absurd: one formatted but empty cell
+    # at XFD1048576 makes a 5 KB file claim 17 billion cells, and the old
+    # reader walked every one. Text past this budget would not fit in a
+    # prompt anyway.
+    XLSX_MAX_CHARS = 400_000
+
     def _read_xlsx(self, file: Path) -> str:
 
-        workbook = load_workbook(str(file), data_only=True)
+        # read_only streams rows instead of building the whole sheet in
+        # memory, and yields only the rows the file actually contains.
+        workbook = load_workbook(str(file), read_only=True, data_only=True)
 
         sections = []
+        budget = self.XLSX_MAX_CHARS
 
-        for sheet in workbook.worksheets:
+        try:
+            for sheet in workbook.worksheets:
 
-            rows = []
+                rows = []
 
-            for row in sheet.iter_rows(values_only=True):
+                # Streaming mode still trusts the sheet's declared size and
+                # pads every gap up to it with empty rows - a billion of
+                # them for that one formatted cell. Forgetting the declared
+                # size makes it yield only the rows really in the file.
+                sheet.reset_dimensions()
 
-                cells = [str(c) if c is not None else "" for c in row]
-                rows.append("\t".join(cells))
+                for row in sheet.iter_rows(values_only=True):
 
-            sections.append(f"--- Sheet: {sheet.title} ---\n" + "\n".join(rows))
+                    cells = ["" if c is None else str(c) for c in row]
 
-            # openpyxl keeps sheet images on a private attribute; there
-            # is no public accessor, so this is guarded rather than
-            # relied upon.
-            for image in getattr(sheet, "_images", []) or []:
+                    # Trailing empty cells are formatting, not data.
+                    while cells and not cells[-1]:
+                        cells.pop()
 
-                try:
-                    blob = image.ref.getvalue() if hasattr(image.ref, "getvalue") else image.ref
+                    if not cells:
+                        continue
 
-                    text = _ocr_bytes(blob) if isinstance(blob, bytes) else _ocr(blob)
+                    line = "\t".join(cells)
+                    budget -= len(line) + 1
 
-                    if text:
-                        sections.append(f"[Text found in an image on {sheet.title}:]\n{text}")
+                    if budget < 0:
+                        rows.append("[... the rest of this workbook was too long to include]")
+                        break
 
-                except Exception:
-                    continue
+                    rows.append(line)
+
+                sections.append(f"--- Sheet: {sheet.title} ---\n" + "\n".join(rows))
+
+                if budget < 0:
+                    break
+
+        finally:
+            workbook.close()
+
+        images = self._ocr_zip_media(file, "xl/media/")
+
+        if images:
+            sections.append(images)
 
         return "\n\n".join(sections)
+
+    @classmethod
+    def _ocr_zip_media(cls, file: Path, prefix: str) -> str:
+        """OCR the images stored in an Office archive's media folder.
+
+        Used for spreadsheets: openpyxl only exposes sheet images in its
+        full, non-streaming mode, and then only on a private attribute.
+        """
+
+        found = []
+
+        try:
+            with zipfile.ZipFile(file) as archive:
+                for name in archive.namelist():
+
+                    if not name.startswith(prefix):
+                        continue
+
+                    if len(found) >= cls.OCR_MAX_IMAGES:
+                        break
+
+                    text = _ocr_bytes(archive.read(name))
+
+                    if text:
+                        found.append(text)
+
+        except Exception as error:
+            print(f"[OCR] embedded images could not be read: {error}")
+
+        if not found:
+            return ""
+
+        return "\n\n".join(["[Text found in embedded images:]"] + found)
 
     def _read_xls(self, file: Path) -> str:
 
@@ -650,9 +901,10 @@ class FilesystemService:
 
     def _read_image(self, file: Path) -> str:
 
-        image = Image.open(file)
-
-        text = pytesseract.image_to_string(image)
+        # PIL refuses images past its decompression-bomb limit by itself;
+        # the with-block releases the file handle either way.
+        with Image.open(file) as image:
+            text = pytesseract.image_to_string(image)
 
         if not text.strip():
             return "[No readable text found in this image via OCR.]"
@@ -730,6 +982,12 @@ class FilesystemService:
 
         try:
 
+            if self._network_path(path):
+                return {
+                    "success": False,
+                    "error": "Athena only lists folders on this computer, not network paths.",
+                }
+
             directory = Path(path)
 
             if not directory.exists():
@@ -776,6 +1034,12 @@ class FilesystemService:
     def info(self, path: str):
 
         try:
+
+            if self._network_path(path):
+                return {
+                    "success": False,
+                    "error": "Athena only checks paths on this computer, not network paths.",
+                }
 
             file = Path(path)
 

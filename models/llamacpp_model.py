@@ -10,10 +10,13 @@ The server is started for each writing round and stopped afterwards, so
 it never competes with the gatherer model for VRAM or RAM.
 """
 
+import ctypes
 import json
 import re
 import shlex
 import subprocess
+import sys
+import threading
 import time
 
 import requests
@@ -72,8 +75,12 @@ class LlamaCppModel(BaseModel):
     # ------------------------------------------------------------
 
     def _command(self, limits=None) -> list:
-        # posix=False keeps Windows backslashes intact.
-        extra = shlex.split(self.extra_args, posix=False) if self.extra_args else []
+        # posix=False keeps Windows backslashes intact - and the quotes,
+        # which then reached llama-server as part of a path.
+        extra = [
+            part[1:-1] if len(part) > 1 and part[0] == part[-1] and part[0] in "\"'" else part
+            for part in (shlex.split(self.extra_args, posix=False) if self.extra_args else [])
+        ]
 
         limit_args, self.limit_notes = resource_limits.llama_server_args(
             limits if limits is not None else resource_limits.load(),
@@ -98,10 +105,14 @@ class LlamaCppModel(BaseModel):
     def apply_ram_cap(self, ram_gb):
         """Cap the running server's RAM now, without a restart."""
 
-        if not self.running:
+        # Read once: the turn thread can stop the server and clear
+        # _process between a check and its use.
+        process = self._process
+
+        if process is None or process.poll() is not None:
             return
 
-        ok, message = resource_limits.apply_ram_cap(self._process.pid, ram_gb)
+        ok, message = resource_limits.apply_ram_cap(process.pid, ram_gb)
         print(f"[LIMITS] {message}")
 
         if not ok:
@@ -122,6 +133,20 @@ class LlamaCppModel(BaseModel):
         if self.running:
             return
 
+        # Something already answering on the port is a server left over
+        # from a crash or a killed Athena. Starting another fails to bind,
+        # and the health check could even be answered by the old one.
+        try:
+            requests.get(f"{self.base_url}/health", timeout=1)
+        except requests.RequestException:
+            pass
+        else:
+            raise RuntimeError(
+                f"Port {self.port} is already in use, probably by a llama-server "
+                f"left running. Close it (Task Manager -> llama-server.exe) or set "
+                f"ATHENA_ULTRA_SERVER_PORT to another port."
+            )
+
         WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
         # Written to a file rather than a pipe: llama-server is chatty,
         # and an unread pipe fills up and stalls the server.
@@ -136,6 +161,11 @@ class LlamaCppModel(BaseModel):
             stderr=subprocess.STDOUT,
             creationflags=flags,
         )
+
+        # Tied to Athena's own lifetime: if Athena is killed or its console
+        # closed, Windows ends the server too instead of leaving it holding
+        # the GPU, gigabytes of RAM and the port.
+        self._job = _kill_with_parent(self._process)
 
         # Applied before the model is mapped, so the cap holds from the
         # first page the server touches.
@@ -155,8 +185,9 @@ class LlamaCppModel(BaseModel):
                 try:
                     health = requests.get(f"{self.base_url}/health", timeout=2)
 
-                    # 503 while the model is still loading.
-                    if health.status_code == 200:
+                    # 503 while the model is still loading. A 200 only
+                    # counts if it is our process that is up.
+                    if health.status_code == 200 and self._process.poll() is None:
                         return
 
                 except requests.RequestException:
@@ -206,6 +237,7 @@ class LlamaCppModel(BaseModel):
         num_predict=RESPONSE_MAX_TOKENS,
         think=None,
         on_token=None,
+        should_stop=None,
     ):
         """Same contract as OllamaModel.complete, plus `on_token`.
 
@@ -224,6 +256,10 @@ class LlamaCppModel(BaseModel):
             ],
             "stream": True,
             "stream_options": {"include_usage": True},
+            # Progress chunks while the prompt is read, so the stream is
+            # not silent for the whole prefill. Builds that don't know it
+            # ignore it.
+            "return_progress": True,
             "chat_template_kwargs": {"enable_thinking": bool(think)},
         }
 
@@ -253,40 +289,66 @@ class LlamaCppModel(BaseModel):
 
             response.raise_for_status()
 
-            for raw in response.iter_lines():
-                now = time.perf_counter() - started
+            # A stop must work even while nothing is streaming: reading a
+            # long prompt can be silent for many minutes, and the Stop
+            # button used to wait for the next line. Closing the response
+            # from here makes the read loop end and llama-server abandon
+            # the request.
+            stopped = threading.Event()
+            finished = threading.Event()
 
-                if on_token and now - last_tick >= _TICK_SECONDS:
-                    last_tick = now
-                    on_token(tokens, now)
+            def watch():
+                while not finished.wait(1.0):
+                    if should_stop and should_stop():
+                        stopped.set()
+                        response.close()
+                        return
 
-                if not raw:
-                    continue
+            threading.Thread(target=watch, daemon=True).start()
 
-                line = raw.decode("utf-8", errors="replace")
+            # Lines are handled as they arrive - progress and the token
+            # count update live - and the watcher above can end the
+            # stream at any point by closing it.
+            try:
+                for raw in self._stream_lines(response, stopped):
+                    now = time.perf_counter() - started
 
-                if not line.startswith("data:"):
-                    continue
+                    if on_token and now - last_tick >= _TICK_SECONDS:
+                        last_tick = now
+                        on_token(tokens, now)
 
-                data = line[5:].strip()
+                    if not raw:
+                        continue
 
-                if data == "[DONE]":
-                    break
+                    line = raw.decode("utf-8", errors="replace")
 
-                try:
-                    chunk = json.loads(data)
-                except ValueError:
-                    continue
+                    if not line.startswith("data:"):
+                        continue
 
-                for choice in chunk.get("choices") or []:
-                    text = (choice.get("delta") or {}).get("content")
+                    data = line[5:].strip()
 
-                    if text:
-                        pieces.append(text)
-                        tokens += 1
+                    if data == "[DONE]":
+                        break
 
-                if chunk.get("usage") or chunk.get("timings"):
-                    final = chunk
+                    try:
+                        chunk = json.loads(data)
+                    except ValueError:
+                        continue
+
+                    for choice in chunk.get("choices") or []:
+                        text = (choice.get("delta") or {}).get("content")
+
+                        if text:
+                            pieces.append(text)
+                            tokens += 1
+
+                    if chunk.get("usage") or chunk.get("timings"):
+                        final = chunk
+            finally:
+                finished.set()
+
+            if stopped.is_set():
+                raise InterruptedError("stopped")
 
         USAGE.record(_ollama_shaped_usage(final, tokens))
 
@@ -299,6 +361,16 @@ class LlamaCppModel(BaseModel):
 
         return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
 
+    @staticmethod
+    def _stream_lines(response, stopped):
+        """Lines from the stream, ending quietly if a stop closed it."""
+
+        try:
+            yield from response.iter_lines()
+        except Exception:
+            if not stopped.is_set():
+                raise
+
     def chat(self, state, message, system_prompt=None, **_):
         """Single-turn chat; Ultra mode only ever calls complete()."""
 
@@ -308,6 +380,66 @@ class LlamaCppModel(BaseModel):
         state.messages.append({"role": "assistant", "content": answer})
 
         return answer
+
+
+def _kill_with_parent(process):
+    """Put a child process in a Windows job that dies with Athena.
+
+    Returns the job handle, which must stay open for as long as the
+    child should live, or None where this isn't available.
+    """
+
+    if sys.platform != "win32":
+        return None
+
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class IoCounters(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BasicLimits),
+                ("IoInfo", IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+
+        info = ExtendedLimits()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+        kernel32.SetInformationJobObject(
+            ctypes.c_void_p(job), 9, ctypes.byref(info), ctypes.sizeof(info))
+        kernel32.AssignProcessToJobObject(
+            ctypes.c_void_p(job), ctypes.c_void_p(int(process._handle)))
+
+        return job
+
+    except Exception as error:
+        print(f"[LLAMA.CPP] could not tie the server to Athena's lifetime: {error}")
+        return None
 
 
 def _ollama_shaped_usage(final: dict, streamed_tokens: int) -> dict:

@@ -5,7 +5,9 @@ Searches the web, extracts page content, and ranks it by
 relevance to the search query before returning it.
 """
 
+import ipaddress
 import re
+import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -102,11 +104,44 @@ class WebService:
         "Chrome/137.0 Safari/537.36"
     )
 
+    # Whole-page budget. requests' timeout limits each read, not the
+    # download, so a server trickling a byte at a time held a search -
+    # and with it the turn - for minutes.
+    FETCH_SECONDS = 10
+    MAX_REDIRECTS = 5
+    CACHE_MAX_ENTRIES = 200
+
     def __init__(self):
         self._cache = {}
 
-    def _cache_key(self, query: str, category: str) -> str:
-        return f"{query.strip().lower()}|{category}"
+    def _cache_key(self, query: str, category: str, max_results: int = 4) -> str:
+        # The result count is part of the key: Max mode asks for more
+        # results than Fast, and was being handed Fast's cached four.
+        return f"{query.strip().lower()}|{category}|{max_results}"
+
+    @staticmethod
+    def _public_host(host: str) -> bool:
+        """Whether a host name resolves only to public internet addresses.
+
+        Search results and their redirects are chosen by strangers, so a
+        page must not be able to send Athena's requests to this machine
+        or to devices on the local network.
+        """
+
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except (OSError, UnicodeError):
+            return False
+
+        for info in infos:
+            try:
+                address = ipaddress.ip_address(info[4][0].split("%")[0])
+            except ValueError:
+                return False
+            if not address.is_global:
+                return False
+
+        return bool(infos)
 
     def _is_trusted(self, url: str, category: str = "general") -> bool:
 
@@ -189,7 +224,7 @@ class WebService:
 
     def search(self, query: str, category: str = "general", max_results: int = 4):
 
-        cache_key = self._cache_key(query, category)
+        cache_key = self._cache_key(query, category, max_results)
         cached = self._cache.get(cache_key)
 
         if cached:
@@ -263,6 +298,10 @@ class WebService:
 
             self._cache[cache_key] = (time.time(), result)
 
+            # Bounded: oldest entries go first.
+            while len(self._cache) > self.CACHE_MAX_ENTRIES:
+                self._cache.pop(next(iter(self._cache)))
+
             return result
 
         except Exception as e:
@@ -288,35 +327,72 @@ class WebService:
             return ""
 
         try:
-            response = requests.get(
-                url,
-                headers={"User-Agent": self.USER_AGENT},
-                timeout=(3, 6),
-                stream=True,
-            )
-            response.raise_for_status()
+            deadline = time.monotonic() + self.FETCH_SECONDS
+            response = None
 
-            content_type = response.headers.get("Content-Type", "").casefold()
-            if content_type and not any(
-                kind in content_type for kind in ("text/", "html", "xml")
-            ):
+            # Redirects are followed by hand so every hop is checked: a
+            # public page redirecting to 127.0.0.1 or a router's address
+            # would otherwise be fetched like any other.
+            for _ in range(self.MAX_REDIRECTS + 1):
+
+                if response is not None:
+                    response.close()
+
+                if urlsplit(url).scheme not in ("http", "https"):
+                    return ""
+
+                if not self._public_host(urlsplit(url).hostname or ""):
+                    print(f"[WEB FETCH] skipped non-public address: {url}")
+                    return ""
+
+                response = requests.get(
+                    url,
+                    headers={"User-Agent": self.USER_AGENT},
+                    timeout=(3, 6),
+                    stream=True,
+                    allow_redirects=False,
+                )
+
+                if response.is_redirect and response.headers.get("Location"):
+                    url = requests.compat.urljoin(url, response.headers["Location"])
+                    continue
+
+                break
+
+            else:
+                response.close()
                 return ""
 
-            chunks = []
-            downloaded = 0
-            for chunk in response.iter_content(chunk_size=16384):
-                if not chunk:
-                    continue
-                downloaded += len(chunk)
-                if downloaded > self.MAX_DOWNLOAD_BYTES:
-                    break
-                chunks.append(chunk)
+            with response:
+                response.raise_for_status()
+
+                content_type = response.headers.get("Content-Type", "").casefold()
+                if content_type and not any(
+                    kind in content_type for kind in ("text/", "html", "xml")
+                ):
+                    return ""
+
+                chunks = []
+                downloaded = 0
+                for chunk in response.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    downloaded += len(chunk)
+                    if downloaded > self.MAX_DOWNLOAD_BYTES:
+                        break
+                    chunks.append(chunk)
+                    if time.monotonic() > deadline:
+                        print(f"[WEB FETCH] stopped a slow download: {url}")
+                        break
+
+                # Only a charset the server actually declared is trusted.
+                # Without one, requests assumes ISO-8859-1 and UTF-8 pages
+                # came out as mojibake; given bytes, BeautifulSoup reads
+                # the page's own <meta charset> instead.
+                declared = response.encoding if "charset=" in content_type else None
 
             body = b"".join(chunks)
-            encoding = response.encoding or "utf-8"
-            page_text = body.decode(encoding, errors="replace")
-
-            soup = BeautifulSoup(page_text, "html.parser")
+            soup = BeautifulSoup(body, "html.parser", from_encoding=declared)
 
             strip_tags = [
                 "script", "style", "noscript", "svg", "canvas", "iframe",

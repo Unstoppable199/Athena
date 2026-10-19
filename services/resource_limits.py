@@ -41,7 +41,7 @@ the RAM cap is also applied straight away to a writer that is running.
 
 import ctypes
 import json
-import os
+import math
 import re
 import subprocess
 import sys
@@ -155,6 +155,11 @@ def validate(raw: dict, hw: dict = None, floors: dict = None,
         except (TypeError, ValueError):
             raise ValueError(f"{name} must be a number")
 
+        # NaN passes every comparison below (all are False) and was saved,
+        # then crashed the writer's start; infinity is no better.
+        if not math.isfinite(value):
+            raise ValueError(f"{name} must be a number")
+
         if whole:
             value = int(round(value))
 
@@ -238,7 +243,8 @@ def supported_flags(exe: str):
 
     try:
         text = subprocess.run(
-            [exe, "--help"], capture_output=True, text=True, timeout=30,
+            [exe, "--help"], capture_output=True, timeout=30,
+            encoding="utf-8", errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):

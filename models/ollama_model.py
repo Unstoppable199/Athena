@@ -252,9 +252,11 @@ def _model_layout(model_name):
         layers = next(
             (int(v) for k, v in info.items() if k.endswith(".block_count")), None,
         )
+        # Ollama lists "llama3.2" as "llama3.2:latest".
+        names = {model_name, model_name if ":" in model_name else f"{model_name}:latest"}
         size = next(
             (m.get("size") for m in _CLIENT.list().get("models") or []
-             if m.get("model") == model_name),
+             if m.get("model") in names),
             None,
         )
 
@@ -264,7 +266,10 @@ def _model_layout(model_name):
     except Exception as error:
         print(f"[LIMITS] could not read the layout of {model_name}: {error}")
 
-    _LAYOUT[model_name] = layout
+    # Only a real answer is cached. A failed lookup cached as None meant
+    # the GPU cap was never applied again for the rest of the run.
+    if layout:
+        _LAYOUT[model_name] = layout
     return layout
 
 

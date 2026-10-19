@@ -7,6 +7,8 @@ bound to 127.0.0.1, not exposed on the network.
 """
 
 import base64
+import copy
+import re
 import sys
 import tempfile
 import threading
@@ -15,11 +17,13 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi.staticfiles import StaticFiles
 from fastapi import BackgroundTasks, FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 
 import time
 
+from config import ATHENA_HOST, ATHENA_PORT
 from core import __version__
 from core.agent import (
     Agent, PROGRESS, RESPONSE_MODEL, MODES, RETIRED_MODES, Stopped,
@@ -61,6 +65,38 @@ app = FastAPI(
     description="Local, evidence-grounded assistant API.",
     lifespan=lifespan,
 )
+
+# Athena has no login: anything that can reach it can read every saved
+# conversation and make it read files or run code. Binding to loopback
+# keeps other machines out, but not other websites in the user's own
+# browser, so two more checks:
+#
+# DNS rebinding: a page at evil.example re-points its name to 127.0.0.1
+# and becomes "same-origin" with Athena. Its requests still carry
+# Host: evil.example, so only Athena's own host names are accepted.
+# ("testserver" is the name Starlette's TestClient uses.)
+_LOCAL_HOSTS = ["127.0.0.1", "localhost", "testserver"]
+if ATHENA_HOST not in _LOCAL_HOSTS and ATHENA_HOST != "0.0.0.0":
+    _LOCAL_HOSTS.append(ATHENA_HOST)
+
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=_LOCAL_HOSTS)
+
+# Cross-site requests: any website can make the browser POST a form to
+# 127.0.0.1. Endpoints with a JSON body are protected by the content
+# type, but /retry, /stop and the conversation switches take no body.
+# A state-changing request from another origin is refused.
+_LOCAL_ORIGINS = {f"http://{host}:{ATHENA_PORT}" for host in _LOCAL_HOSTS}
+
+
+@app.middleware("http")
+async def _same_origin_only(request, call_next):
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin")
+        cross_site = request.headers.get("sec-fetch-site") == "cross-site"
+        if cross_site or (origin and origin not in _LOCAL_ORIGINS):
+            return PlainTextResponse("Cross-site requests are not allowed.", status_code=403)
+    return await call_next(request)
+
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -148,16 +184,42 @@ def _try_turn_lock() -> bool:
     return _TURN.acquire(blocking=False)
 
 
+# Set while old messages are being summarised after a reply. That is a
+# model call made under the turn lock with nothing on screen, and on a
+# partly CPU-bound model it can outlast the normal 20-second wait - so
+# the next message was bounced with "still finishing" while nothing
+# visibly ran. A request that finds the lock held for this waits longer.
+_MAINTAINING = threading.Event()
+_MAINTENANCE_WAIT_SECONDS = 180
+
+
+def _acquire_turn() -> bool:
+    if _TURN.acquire(timeout=_TURN_WAIT_SECONDS):
+        return True
+    return _MAINTAINING.is_set() and _TURN.acquire(timeout=_MAINTENANCE_WAIT_SECONDS)
+
+
+def _busy_reply(action: str) -> "ChatResponse":
+    # error=True: it is not an answer, and shown as one it got a chime
+    # and a redo button - and redo then took back the previous answer.
+    return ChatResponse(
+        response=f"Athena is still finishing the previous reply. Give it a moment and {action}.",
+        error=True,
+    )
+
+
 def _maintain_memory_when_idle():
     """Compact old history after a response, never over an active turn."""
 
     if not _try_turn_lock():
         return
+    _MAINTAINING.set()
     try:
         maintain = getattr(agent, "maintain_memory", None)
         if callable(maintain):
             maintain()
     finally:
+        _MAINTAINING.clear()
         _TURN.release()
 
 
@@ -477,19 +539,24 @@ def set_mode(request: ModeRequest):
 @app.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest, background_tasks: BackgroundTasks):
 
-    if not _TURN.acquire(timeout=_TURN_WAIT_SECONDS):
-        return ChatResponse(
-            response=(
-                "Athena is still finishing the previous reply. "
-                "Give it a moment and send that again."
-            )
-        )
+    if not _acquire_turn():
+        return _busy_reply("send that again")
 
     try:
+        # Remembered so a redo of this turn can send the image again.
+        _LAST_IMAGE.update(
+            conversation=getattr(getattr(agent, "state", None), "conversation_id", None),
+            image=request.image,
+        )
         return _answer(request, background_tasks)
 
     finally:
         _TURN.release()
+
+
+# The image sent with the latest message, for redoing that turn: images
+# are not kept in the conversation history.
+_LAST_IMAGE = {"conversation": None, "image": None}
 
 
 @app.post("/retry", response_model=ChatResponse)
@@ -502,21 +569,32 @@ def retry(background_tasks: BackgroundTasks):
     it - so "try that again" has to mean the earlier try is gone.
     """
 
-    if not _TURN.acquire(timeout=_TURN_WAIT_SECONDS):
-        return ChatResponse(
-            response=(
-                "Athena is still finishing the previous reply. "
-                "Give it a moment and try again."
-            )
-        )
+    if not _acquire_turn():
+        return _busy_reply("try again")
 
     try:
+        # Taking the turn back edits the live conversation. If the new
+        # attempt is stopped or fails it is never saved - and the old
+        # exchange was already gone, so a stopped redo lost it for good.
+        saved = copy.deepcopy(getattr(agent, "state", None))
+        conversation = getattr(saved, "conversation_id", None)
+
         message = agent.take_back_last_turn()
 
         if not message:
             return ChatResponse(response="There's nothing to redo yet.")
 
-        return _answer(ChatRequest(message=message), background_tasks)
+        image = (
+            _LAST_IMAGE["image"]
+            if _LAST_IMAGE["conversation"] == conversation else None
+        )
+
+        reply = _answer(ChatRequest(message=message, image=image), background_tasks)
+
+        if (reply.stopped or reply.error) and saved is not None:
+            agent.state = saved
+
+        return reply
 
     finally:
         _TURN.release()
@@ -643,8 +721,24 @@ def index():
     which is exactly what it was doing. These headers make it ask.
     """
 
-    return HTMLResponse(
+    # Static files are versioned by modification time. The template's
+    # hand-written "?v=2" had not changed since the first release, so a
+    # fresh page could run a stale cached athena.js.
+    def versioned(match):
+        file = STATIC_DIR / match.group(1)
+        try:
+            return f"/static/{match.group(1)}?v={int(file.stat().st_mtime)}"
+        except OSError:
+            return match.group(0)
+
+    html = re.sub(
+        r"/static/([\w.-]+\.(?:js|css))(?:\?v=\w+)?",
+        versioned,
         TEMPLATE_PATH.read_text(encoding="utf-8"),
+    )
+
+    return HTMLResponse(
+        html,
         headers={
             "Cache-Control": "no-store, no-cache, must-revalidate",
             "Pragma": "no-cache",
