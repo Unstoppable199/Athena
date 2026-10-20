@@ -57,6 +57,11 @@
   let modes = [];
   let currentMode = localStorage.getItem("athena-mode") || "";
 
+  /* Short or detailed answers, for modes that offer the choice (Ultra,
+     where every written token costs seconds). Short unless the user
+     picked detailed; kept in the browser like the mode. */
+  let detailedAnswers = localStorage.getItem("athena-detailed") === "on";
+
   /* True only while a model is being swapped. Checked in send() as
      well as disabling the button, because Enter reaches send()
      directly and would otherwise sail past a disabled button. */
@@ -102,6 +107,11 @@
         currentMode = data.current;
       }
 
+      /* Same rule as the mode: the server holds what is in effect. */
+      if (detailedAnswers !== Boolean(data.detailed)) {
+        await applyAnswerLength(detailedAnswers);
+      }
+
       renderModes();
 
     } catch (err) {
@@ -145,6 +155,54 @@
       });
 
       modeMenu.appendChild(option);
+
+      /* Below a mode that offers it: short or detailed answers. A row
+         of its own, not inside the option, since a button can't hold
+         buttons. Choosing doesn't switch mode or close the menu. */
+      if (mode.lengths) {
+        const row = document.createElement("div");
+        row.className = "mode-length";
+        row.setAttribute("role", "group");
+        row.setAttribute("aria-label", mode.label + " answer length");
+
+        const label = document.createElement("span");
+        label.textContent = "Answers";
+        row.appendChild(label);
+
+        for (const [detailed, text, title] of [
+          [false, "Short", "A few sentences. Much quicker."],
+          [true, "Detailed", "A full explanation with the working. Takes longer."],
+        ]) {
+          const choice = document.createElement("button");
+          choice.type = "button";
+          choice.textContent = text;
+          choice.title = title;
+          choice.setAttribute("aria-pressed", String(detailedAnswers === detailed));
+          choice.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (detailedAnswers !== detailed) applyAnswerLength(detailed).then(renderModes);
+          });
+          row.appendChild(choice);
+        }
+
+        modeMenu.appendChild(row);
+      }
+    }
+  }
+
+  async function applyAnswerLength(detailed) {
+    try {
+      const res = await fetch("/answer-length", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ detailed }),
+      });
+      const data = await res.json();
+      detailedAnswers = Boolean(data.detailed);
+      localStorage.setItem("athena-detailed", detailedAnswers ? "on" : "off");
+      if (!data.ok) alert(data.error || "Couldn't change the answer length.");
+    } catch (err) {
+      alert("Couldn't reach Athena to change the answer length.");
     }
   }
 

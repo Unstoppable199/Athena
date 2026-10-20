@@ -203,6 +203,43 @@ working means showing the working that actually happened.
     },
 }
 
+# Ultra's writer spends about three seconds on every token, so length
+# is time: a 200-token answer costs ten minutes. Short is the default;
+# the user can ask for the long version from the mode menu.
+ULTRA_SHORT_STYLE = """
+
+----------------------------------------
+KEEP THE ANSWER SHORT
+----------------------------------------
+
+Every word you write takes this computer about three seconds, so say
+only what answers the question.
+
+- Lead with the answer itself, usually in one to three sentences.
+- No preamble, no restating the question, no closing offers.
+- No formulas or step-by-step working unless the user asked for them.
+- Use a short list only when the question asks for several items.
+
+Short never means less accurate: keep every figure, name and date the
+answer needs.
+"""
+
+ULTRA_DETAILED_STYLE = """
+
+----------------------------------------
+GIVE A FULL EXPLANATION
+----------------------------------------
+
+The user asked for detailed answers and accepts that they take longer.
+
+- Give the answer first, then explain how it was reached.
+- Show the working for any calculation, naming the formula used.
+- Add the background a reader needs to understand the answer.
+- Define any term the first time it appears.
+
+Never pad: every sentence should add something the evidence supports.
+"""
+
 # Ultra mode exists only on machines that have the giant model on disk.
 # Every role that talks to Ollama uses the gatherer, so incidental calls
 # (summaries, typo repair) stay quick; "composer" names the llama.cpp
@@ -219,7 +256,9 @@ if ULTRA_MODEL_PATH:
         "vision": FAST_VISION_MODEL,
         "code": ULTRA_GATHER_MODEL,
         "composer": ULTRA_MODEL_LABEL,
-        "style": None,
+        "style": ULTRA_SHORT_STYLE,
+        # Used instead of "style" when the user picks detailed answers.
+        "detailed_style": ULTRA_DETAILED_STYLE,
         "min_sources": 2,
     }
 
@@ -3059,6 +3098,10 @@ class Agent:
         self.state = ConversationState()
         self.mode = mode if mode in MODES else DEFAULT_MODE
 
+        # The user's choice of answer length, for modes that offer one.
+        # Kept across mode switches, like the conversation.
+        self.detailed_answers = False
+
         self.store = store or ConversationStore()
 
         self._build_for_mode(self.mode)
@@ -3110,6 +3153,7 @@ class Agent:
 
         self.response_supports_thinking = _supports_thinking(config["response"])
         self.response_style = config.get("style")
+        self.detailed_style = config.get("detailed_style")
 
         # The accuracy knobs. Read straight off the config so a mode
         # only has to name the ones it changes.
@@ -3155,7 +3199,8 @@ class Agent:
         previous_mode = self.mode
         runtime_keys = {
             "planner_model", "response_model", "vision_model", "code_model",
-            "composer_model", "response_supports_thinking", "response_style", "search_results",
+            "composer_model", "response_supports_thinking", "response_style", "detailed_style",
+            "search_results",
             "min_sources", "force_compute", "self_check", "router", "planner",
             "executor",
         }
@@ -3250,6 +3295,9 @@ Treat them as things the user already told you."""
         """
 
         style = getattr(self, "response_style", None)
+
+        if getattr(self, "detailed_answers", False) and getattr(self, "detailed_style", None):
+            style = self.detailed_style
 
         if not style:
             return system_prompt

@@ -1256,6 +1256,26 @@ check("only max shows its working",
       bool(_max["style"]) and not _fast["style"] and not _balanced["style"],
       "style should be set on max alone")
 
+# Ultra's writer costs about three seconds a token: short answers by
+# default, the long version only when the user picks it.
+from core.agent import Agent as _StyledAgent, ULTRA_SHORT_STYLE, ULTRA_DETAILED_STYLE
+from types import SimpleNamespace as _NS
+_ultra_like = _NS(response_style=ULTRA_SHORT_STYLE, detailed_style=ULTRA_DETAILED_STYLE,
+                  detailed_answers=False)
+check("ultra asks for short answers by default",
+      _StyledAgent._styled(_ultra_like, "BASE") == "BASE" + ULTRA_SHORT_STYLE
+      and "KEEP THE ANSWER SHORT" in ULTRA_SHORT_STYLE)
+_ultra_like.detailed_answers = True
+check("detailed answers swap in the full-explanation instructions",
+      _StyledAgent._styled(_ultra_like, "BASE") == "BASE" + ULTRA_DETAILED_STYLE)
+check("modes without a detailed style ignore the choice",
+      _StyledAgent._styled(_NS(response_style=None, detailed_style=None, detailed_answers=True), "BASE")
+      == "BASE")
+if "ultra" in MODES:
+    check("ultra offers both answer lengths",
+          MODES["ultra"]["style"] == ULTRA_SHORT_STYLE
+          and MODES["ultra"]["detailed_style"] == ULTRA_DETAILED_STYLE)
+
 check("every mode fills in the unset knobs",
       all(k in _mode_config(name) for name in MODES for k in MODE_DEFAULTS),
       "a mode is missing a default")
@@ -4851,6 +4871,15 @@ try:
         _webapp._TURN.release()
     check("renaming waits while a reply is running",
           _busy["ok"] is False and _rstore.load("newer").title == "Newer chat")
+
+    _webapp.agent.detailed_answers = False
+    _len = _rc.post("/answer-length", json={"detailed": True}).json()
+    _listed = _rc.get("/modes").json()
+    check("the answer-length endpoint sets the choice and /modes reports it",
+          _len == {"ok": True, "detailed": True} and _webapp.agent.detailed_answers is True
+          and _listed["detailed"] is True
+          and all("lengths" in m for m in _listed["modes"]), f"got: {_len}")
+    _rc.post("/answer-length", json={"detailed": False})
 finally:
     _webapp.agent = _real_agent
     _shutil.rmtree(_rename_dir, ignore_errors=True)
@@ -6027,6 +6056,9 @@ check("Save reloads loaded models whose settings changed, and only those",
 # The limits are plain sliders: the top of each is all of it, saved as no cap.
 _page = (Path(__file__).resolve().parent.parent / "core" / "templates" / "index.html").read_text(encoding="utf-8")
 _js = (Path(__file__).resolve().parent.parent / "core" / "static" / "athena.js").read_text(encoding="utf-8")
+check("the mode menu offers short or detailed answers where a mode allows it",
+      "mode.lengths" in _js and '"/answer-length"' in _js and "athena-detailed" in _js
+      and ".mode-length" in _page)
 check("the limits have no tick boxes; the slider's top is saved as all of it",
       "limit-on" not in _page and "limit-on" not in _js
       and "body[row.dataset.limit] = sliderValue(row);" in _js

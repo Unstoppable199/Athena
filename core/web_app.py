@@ -414,6 +414,7 @@ def modes():
 
     return {
         "current": agent.mode,
+        "detailed": bool(getattr(agent, "detailed_answers", False)),
         "modes": [
             {
                 "name": name,
@@ -422,10 +423,33 @@ def modes():
                 # Ultra mode's answers come from its composer, not the
                 # Ollama gatherer that fills the response slot.
                 "model": config.get("composer") or config["response"],
+                # Whether this mode lets the user pick short or detailed
+                # answers.
+                "lengths": bool(config.get("detailed_style")),
             }
             for name, config in MODES.items()
         ],
     }
+
+
+class AnswerLengthRequest(BaseModel):
+    detailed: bool
+
+
+@app.post("/answer-length")
+def set_answer_length(request: AnswerLengthRequest):
+    """Short or detailed answers, for modes that offer the choice.
+
+    Takes effect from the next model call, so it is refused while a
+    reply is running: half an answer written each way helps no one.
+    """
+
+    if PROGRESS.busy:
+        return {"ok": False, "error": "Wait for the current reply to finish.",
+                "detailed": agent.detailed_answers}
+
+    agent.detailed_answers = request.detailed
+    return {"ok": True, "detailed": agent.detailed_answers}
 
 
 def _mode_models(mode) -> set:
