@@ -388,7 +388,17 @@ def llama_server_args(limits: dict, base_args: str = "", hw: dict = None,
         wanted += [("-ub", [batch]), ("-b", [batch])]
 
     if "flash_attn" in tuned:
-        wanted.append(("-fa", ["on" if tuned["flash_attn"] else "off"]))
+        # llama.cpp refuses to start with a quantised V cache and flash
+        # attention off, and the benchmark measures with the default f16
+        # cache - so "off" only applies when the V cache isn't quantised.
+        v_cache = re.search(r"(?:--cache-type-v|-ctv)\s+(\S+)", base_args or "")
+        if not tuned["flash_attn"] and v_cache and v_cache.group(1) not in ("f16", "f32", "bf16"):
+            notes.append(
+                f"Flash attention left on: the {v_cache.group(1)} V cache in "
+                "ATHENA_ULTRA_SERVER_ARGS needs it."
+            )
+        else:
+            wanted.append(("-fa", ["on" if tuned["flash_attn"] else "off"]))
 
     if limits.get("cpu_cores"):
         span = f"0-{int(limits['cpu_cores']) - 1}"

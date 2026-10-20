@@ -5792,6 +5792,13 @@ try:
     check("the writer gets its applied flash attention setting",
           _fa_args == ["-fa", "off"], f"got: {_fa_args}")
 
+    # llama-server exits at load with a q8_0 V cache and flash attention off.
+    _q8_args, _q8_notes = _rl.llama_server_args(
+        dict(_rl.DEFAULTS), base_args="-ot exps=CPU --cache-type-k q8_0 --cache-type-v q8_0",
+        hw={"cpu_threads": 16}, free_vram=8.0, tuned={"flash_attn": False})
+    check("flash attention stays on when the V cache is quantised",
+          "-fa" not in _q8_args and any("needs it" in n for n in _q8_notes), f"got: {_q8_args} {_q8_notes}")
+
     # GPU layers and batch size for an Ollama model: 48 layers over 7.6 GB.
     _om._LAYOUT["probe-tuned"] = (48, 7.6)
     _rl._current = dict(_rl.DEFAULTS)
