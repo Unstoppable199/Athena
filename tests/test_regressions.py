@@ -6454,7 +6454,7 @@ print("\n--- showcase: the most recent Grand Prix ---")
 # season tables. Answers named an older race, or the latest without its
 # winner.
 from core.agent import _prepare_search_step as _showcase_prepare
-from core.execution_manager import _newest_first
+from core.execution_manager import _newest_first, _page_date
 from datetime import date as _date, datetime as _datetime
 
 _f1_q = "Who won the most recent Formula 1 Grand Prix?"
@@ -6490,6 +6490,93 @@ check("the latest race already run comes first; undated and future pages last",
       [p["title"].split()[0] for p in _newest_first(_f1_pages, today=_date(2026, 10, 20))]
       == ["Singapore", "Bahrain", "2026", "United"],
       f"got: {[p['title'] for p in _newest_first(_f1_pages, today=_date(2026, 10, 20))]}")
+
+# Ordering was not enough: Max still answered with the older race.
+from core.execution_manager import _latest_event_pages
+_f1_latest = _latest_event_pages(
+    _f1_pages + [{"title": "Singapore GP 2026 report", "content": "",
+                  "snippet": "Oct 12, 2026 · Verstappen won from pole."},
+                 {"title": "US Grand Prix preview",
+                  "snippet": "Oct 19, 2026 · What to expect in Austin", "content": ""}],
+    today=_date(2026, 10, 20),
+)
+check("only the newest race's result pages reach the answer",
+      sorted(p["title"].split()[0] for p in _f1_latest) == ["Singapore", "Singapore"],
+      f"got: {[p['title'] for p in _f1_latest]}")
+_season_table = {
+    "title": "2026 RACE RESULTS", "snippet": "Grand Prix. Date. Winner.",
+    "content": ("Grand Prix | Date | Winner\n"
+                "Bahrain | 04 Oct | Max Verstappen VER\n"
+                "Singapore | 11 Oct | Max Verstappen VER\n"
+                "United States | 25 Oct | |\n"),
+}
+check("a season table is dated by its latest race already run",
+      _page_date(_season_table, today=_date(2026, 10, 20)) == _date(2026, 10, 11))
+_kept_table = _latest_event_pages([_f1_pages[0], _season_table], today=_date(2026, 10, 20))
+check("the season table counts as the newest result, older race reports do not",
+      [p["title"] for p in _kept_table] == ["2026 RACE RESULTS"],
+      f"got: {[p['title'] for p in _kept_table]}")
+check("the table keeps the newest race's row and drops the older one",
+      "Singapore | 11 Oct" in _kept_table[0]["content"]
+      and "Bahrain" not in _kept_table[0]["content"],
+      f"got: {_kept_table[0]['content']!r}")
+check("news-feed timestamps do not date a results page",
+      _page_date({"title": "2026 F1 Singapore Grand Prix results",
+                  "snippet": "Oct 11, 2026 · Check out the full results.",
+                  "content": "20 October 7:15AM\n20 October 10:45AM\n19 October 4:00PM"},
+                 today=_date(2026, 10, 20)) == _date(2026, 10, 11))
+check("a report is dated by its race, not by a 'latest results' sidebar",
+      _page_date({"title": "Race Report & Results 2026 Bahrain Grand Prix", "snippet": "",
+                  "content": ("Verstappen at Sepang on October 04, 2026.\n"
+                              "Pictured on October 04, 2026.\n"
+                              "Latest F1 Results\nOctober 11, 2026")},
+                 today=_date(2026, 10, 20)) == _date(2026, 10, 4))
+
+import services.web_service as _ws_module
+
+
+class _TableResponse:
+    is_redirect = False
+    headers = {"Content-Type": "text/html; charset=utf-8"}
+    encoding = "utf-8"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def close(self):
+        pass
+
+    def raise_for_status(self):
+        pass
+
+    def iter_content(self, chunk_size=16384):
+        yield (b"<html><body><h1>2026 RACE RESULTS</h1><table>"
+               b"<tr><th>Grand Prix</th><th>Date</th><th>Winner</th></tr>"
+               b"<tr><td>Singapore</td><td>11 Oct</td><td><span>Max</span> "
+               b"<span>Verstappen</span></td></tr></table></body></html>")
+
+
+_real_get, _real_public = _ws_module.requests.get, _ws_module.WebService._public_host
+_ws_module.requests.get = lambda *a, **k: _TableResponse()
+_ws_module.WebService._public_host = staticmethod(lambda host: True)
+try:
+    _table_text = _ws_module.WebService().fetch_page(
+        "https://example.com/results", category="sports")
+finally:
+    _ws_module.requests.get, _ws_module.WebService._public_host = _real_get, _real_public
+check("a results table keeps each race on one line, cells labelled by column",
+      "Grand Prix: Singapore | Date: 11 Oct | Winner: Max Verstappen" in _table_text,
+      f"got: {_table_text!r}")
+from core.agent import _outcome_relationships_supported as _outcome_ok
+_row = ["Grand Prix: Singapore | Date: 11 Oct | Winner: Max Verstappen VER | Team: Red Bull Racing"]
+check("a labelled winner row supports who won that Grand Prix, and only him",
+      _outcome_ok("Max Verstappen won the 2026 Singapore Grand Prix.", _row)
+      and not _outcome_ok("Lando Norris won the 2026 Singapore Grand Prix.", _row))
+check("with no dated result page, the evidence is left as it was",
+      _latest_event_pages(_f1_pages[1:2], today=_date(2026, 10, 20)) == _f1_pages[1:2])
 
 # ----------------------------------------------------------------
 print("\n" + "=" * 55)

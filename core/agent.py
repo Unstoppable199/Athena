@@ -959,7 +959,7 @@ _OUTCOME_CLAIM_RE = re.compile(
 _OUTCOME_SCOPE_WORDS = {
     "cup", "final", "title", "champion", "championship", "tournament",
     "match", "game", "election", "race", "award", "league", "fifa",
-    "uefa", "world",
+    "uefa", "world", "grand", "prix",
 }
 
 _OUTCOME_EVIDENCE_RE = re.compile(
@@ -5208,6 +5208,10 @@ Current User Request:
                     search_urls,
                     results,
                     queries,
+                )
+                print(
+                    "[GROUNDING] outcome sentences in the evidence: "
+                    f"{len(outcome_fallback_evidence)}"
                 )
             web_relevant = bool(web_evidence) and _evidence_is_relevant(
                 web_evidence, queries

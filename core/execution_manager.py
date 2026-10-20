@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import time
+from collections import Counter
 from datetime import date
 
 from services.code_service import CodeService
@@ -35,32 +36,57 @@ _PAGE_DATES = (
     re.compile(_MONTH + r"\s+(?P<day>\d{1,2}),?\s+(?P<year>20\d\d)\b", re.IGNORECASE),
     re.compile(r"\b(?P<day>\d{1,2})\s+" + _MONTH + r",?\s+(?P<year>20\d\d)\b", re.IGNORECASE),
     re.compile(r"\b(?P<year>20\d\d)-(?P<month>\d\d)-(?P<day>\d\d)\b"),
+    # A season table: "Singapore | 11 Oct | Max Verstappen". The year is
+    # the current one; a date that would be in the future is skipped.
+    re.compile(r"\b(?P<day>\d{1,2})\s+" + _MONTH + r"(?![a-z]|,?\s+20\d\d)", re.IGNORECASE),
 )
 
 
-def _latest_page_date(page, today=None):
-    """The latest date, up to today, in a page's title, snippet or lead."""
+_CLOCK_AFTER = re.compile(r",?\s*(?:at\s+)?\d{1,2}[:.]\d\d", re.IGNORECASE)
 
-    today = today or date.today()
-    text = " ".join((
-        str(page.get("title") or ""),
-        str(page.get("snippet") or ""),
-        str(page.get("content") or "")[:600],
-    ))
+
+def _dates_in(text, today):
+    """Every date up to today in the text, in order."""
+
     found = []
     for pattern in _PAGE_DATES:
-        for match in pattern.finditer(text):
+        for match in pattern.finditer(text or ""):
+            # "20 October 7:15AM" is when a news item was posted, not
+            # when anything happened. A results page's feed of these
+            # dated it today and pushed every 11 October result out.
+            if _CLOCK_AFTER.match(text, match.end()):
+                continue
             parts = match.groupdict()
             try:
                 month = (
                     int(parts["month"]) if parts.get("month")
                     else _MONTHS[parts["mon"].casefold()]
                 )
-                found.append(date(int(parts["year"]), month, int(parts["day"])))
+                year = int(parts.get("year") or today.year)
+                found.append((match.start(), date(year, month, int(parts["day"]))))
             except (KeyError, ValueError):
                 continue
-    found = [day for day in found if day <= today]
-    return max(found) if found else None
+    return [day for _, day in sorted(found) if day <= today]
+
+
+def _page_date(page, today=None):
+    """The date a page is about: the one it mentions most.
+
+    Not simply the latest one: a report on the 4 October race carried a
+    "Latest F1 Results: October 11" sidebar, and dated by that it passed
+    for a report on the newer race. Title and snippet dates count three
+    times; on a tie (a season table lists each race once) the latest wins.
+    """
+
+    today = today or date.today()
+    counts = Counter()
+    for day in _dates_in(f"{page.get('title') or ''} {page.get('snippet') or ''}", today):
+        counts[day] += 3
+    for day in _dates_in(str(page.get("content") or ""), today):
+        counts[day] += 1
+    if not counts:
+        return None
+    return max(counts, key=lambda day: (counts[day], day))
 
 
 def _newest_first(pages, today=None):
@@ -71,12 +97,74 @@ def _newest_first(pages, today=None):
     mode answered with the older race.
     """
 
-    dated = [(page, _latest_page_date(page, today)) for page in pages]
+    dated = [(page, _page_date(page, today)) for page in pages]
     ordered = sorted(
         range(len(dated)),
         key=lambda i: (dated[i][1] is None, -(dated[i][1] or date.min).toordinal(), i),
     )
     return [dated[i][0] for i in ordered]
+
+
+_RESULT_WORDS = re.compile(
+    r"\b(?:results?|won|wins|winner|victory|classification|podium|final\s+score|beat)\b",
+    re.IGNORECASE,
+)
+
+# A race weekend's dates ("09 - 11 Oct") and reports published the day
+# after still describe one event; the previous race was a week earlier.
+_SAME_EVENT_DAYS = 3
+
+
+def _latest_event_pages(pages, today=None):
+    """Only the evidence about the newest dated result, when there is one.
+
+    Ordering alone was not enough. Given Singapore (11 Oct) result pages
+    first, Balanced still named no race and Max answered with the
+    Bahrain race of 4 Oct, which season tables and older reports
+    mentioned more often. For a "latest result" question an older event
+    cannot be the answer, so its pages, undated season overviews, and
+    the older rows of a season table are not offered at all. Pages count
+    as result pages only when they say so; a preview dated yesterday is
+    not the latest result.
+    """
+
+    today = today or date.today()
+    results = [
+        (page, _page_date(page, today)) for page in pages
+        if _RESULT_WORDS.search(
+            f"{page.get('title') or ''} {page.get('snippet') or ''}"
+        )
+    ]
+    newest = max((day for _, day in results if day), default=None)
+    if newest is None:
+        return pages
+
+    def recent(day):
+        return (newest - day).days <= _SAME_EVENT_DAYS
+
+    kept = []
+    for page, day in results:
+        if not day or not recent(day):
+            continue
+        content = str(page.get("content") or "").split("\n")
+        # A season overview (a results table, Wikipedia's season page,
+        # a news hub) covers many events, and its undated lines are
+        # about older ones: Max answered with Monaco from one. Only its
+        # opening lines and the lines dated to the newest event stay.
+        overview = len(set(_dates_in("\n".join(content), today))) >= 3
+        lines, about_newest = [], False
+        for index, line in enumerate(content):
+            dates = _dates_in(line, today)
+            if dates:
+                if any(recent(d) for d in dates):
+                    lines.append(line)
+                    about_newest = True
+            elif not overview or index < 2:
+                lines.append(line)
+        if overview and not about_newest:
+            continue
+        kept.append({**page, "content": "\n".join(lines)})
+    return kept or pages
 
 
 def _live_data_fallback_query(tool, args):
@@ -587,7 +675,7 @@ class ExecutionManager:
         result = {
             "success": True,
             "data": (
-                _newest_first(self._deduplicate_pages(all_pages))
+                _latest_event_pages(_newest_first(self._deduplicate_pages(all_pages)))
                 if args.get("newest_first")
                 else self._deduplicate_pages(all_pages)
             ),
