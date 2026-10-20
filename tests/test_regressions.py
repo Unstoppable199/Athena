@@ -6363,6 +6363,13 @@ _read_names = [Path(c["args"]["path"]).name for c in _folder_exec.calls
 check("each C++ file in the folder is read, and nothing else is",
       sorted(_read_names) == ["infix_to_postfix.cpp", "reverse_list.cpp"],
       f"read: {_read_names}")
+_list_step = {"type": "filesystem.list", "args": {"path": str(_cpp_dir)}}
+_list_steps, _list_results = [_list_step], [_FolderExecutor().fs.list(str(_cpp_dir))]
+_cpp_agent._expand_listing(f"Which C++ files are in {_cpp_dir}?", _list_steps, _list_results, [])
+check("the narrowed listing names each file's full path, so the folder is grounded",
+      sorted(item.get("path") for item in _list_results[0]["data"])
+      == sorted(str(_cpp_dir / n) for n in ("infix_to_postfix.cpp", "reverse_list.cpp")),
+      f"got: {_list_results[0]['data']}")
 check("the answer is not a dump of the whole directory",
       not _cpp_answer.startswith("Directory contents") and ".env" not in _cpp_answer
       and "do-not-read" not in _cpp_answer,
@@ -6464,6 +6471,10 @@ check("a Grand Prix question stays a sports search, newest result first",
       f"got: {_f1_step['args']}")
 check("it searches for this month's race result by name",
       _f1_step["args"]["queries"][0] == f"Formula 1 Grand Prix race result {_f1_month}",
+      f"got: {_f1_step['args'].get('queries')}")
+check("the latest race is not searched as a season championship",
+      not any("champion" in q for q in _f1_step["args"]["queries"])
+      and len(_f1_step["args"]["queries"]) == 2,
       f"got: {_f1_step['args'].get('queries')}")
 
 _f1_pages = [

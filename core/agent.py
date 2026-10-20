@@ -559,13 +559,21 @@ def _prepare_search_step(step: dict, message: str) -> dict:
             if subject:
                 # Without "race", a Grand Prix query returned driver
                 # biographies and the season calendar instead.
-                noun = "race result" if _MOTORSPORT_RE.search(subject) else "result"
+                race = "race " if _MOTORSPORT_RE.search(subject) else ""
                 today = datetime.now()
-                dated = [f"{subject} {noun} {today.strftime('%B %Y')}"]
+                month = today.strftime('%B %Y')
+                # The result query finds each race's results table; the
+                # winner query finds reports that say "won by" in a
+                # sentence, which a small model can actually cite.
+                dated = [f"{subject} {race}result {month}", f"{subject} {race}winner {month}"]
                 if today.day <= 10:
                     previous = today.replace(day=1) - timedelta(days=1)
-                    dated.append(f"{subject} {noun} {previous.strftime('%B %Y')}")
-                candidates = dated + candidates
+                    dated[1] = f"{subject} {race}result {previous.strftime('%B %Y')}"
+                # "Official final result champion" suits a tournament
+                # final; for the latest race it pulled in the season's
+                # championship pages, so the dated queries replace it,
+                # ahead of any variants the planner wrote (two are kept).
+                variants, candidates = [], dated + variants
             # Several recent events come back; the latest goes first.
             args["newest_first"] = True
 
@@ -3832,8 +3840,13 @@ ANSWER
             ):
                 continue
 
+            folder = Path(str(step.get("args", {}).get("path") or ""))
+            # Each with its full path: Balanced's correct one-line
+            # descriptions were rejected because the folder it named,
+            # C:\Projects\AI, appeared in no evidence line.
             matches = [
-                item for item in result["data"]
+                {**item, "path": str(folder / str(item.get("name")))}
+                for item in result["data"]
                 if isinstance(item, dict)
                 and item.get("type") == "file"
                 and Path(str(item.get("name"))).suffix.casefold() in extensions
@@ -3848,11 +3861,10 @@ ANSWER
             if not matches or not _describes_each_file(request):
                 return
 
-            folder = Path(str(step.get("args", {}).get("path") or ""))
             for item in matches[:MAX_DESCRIBED_FILES]:
                 read_step = {
                     "type": "filesystem.read",
-                    "args": {"path": str(folder / item["name"])},
+                    "args": {"path": item["path"]},
                 }
                 PROGRESS.used("filesystem.read")
                 PROGRESS.set(_STEP_STAGES.get("filesystem.read", "Working"))
