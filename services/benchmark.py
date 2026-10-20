@@ -37,6 +37,10 @@ cores, or given a hard working-set cap, between loading and measuring
 A step that looks slower is measured again, and the step down stops
 only if the slowdown repeats: one 64-token run varies by 5-10%, and a
 single unlucky run stopped gemma3:4b at 8 threads when 4 run as fast.
+For modes, a step within 2% of the 5% line is measured three times and
+judged on the median: Balanced and Max, the same model, once landed on
+8 and 4 cores because one was 6% slower at 6 cores and the other 4.6%
+slower at 4.
 
 More is not always faster: on this 8-core, 16-thread laptop gpt-oss:20b
 wrote 16 tok/s with 4 threads and 13.5 with 16, since a model split
@@ -53,6 +57,7 @@ change nothing until the user presses Apply (see services/tuning.py).
 """
 
 import json
+import statistics
 import subprocess
 import sys
 import threading
@@ -77,6 +82,9 @@ GEN_TOKENS = 256
 # Slower than the fastest by more than this counts as slowing down;
 # within it, the lighter setting is preferred.
 TOLERANCE = 0.05
+
+# A step this close to that line either way is measured three times.
+BORDERLINE = 0.02
 
 # Prompt batch sizes tried for Ollama models, largest first (512 is
 # Ollama's default).
@@ -339,6 +347,29 @@ def recommend_ollama(configs: list) -> dict:
     return recommended
 
 
+def runs_for(speed, best) -> int:
+    """How many runs a mode step needs: three within BORDERLINE of the
+    5% line, two to confirm a clear slowdown, one when clearly fine."""
+
+    if not speed or not best:
+        return 1
+    ratio, line = speed / best, 1 - TOLERANCE
+    if abs(ratio - line) <= BORDERLINE:
+        return 3
+    return 2 if ratio < line else 1
+
+
+def settled(entries: list) -> list:
+    """One entry per stage and setting, at the median speed of its runs."""
+
+    groups = {}
+    for entry in entries:
+        if entry.get("write_tps"):
+            groups.setdefault((entry.get("stage"), entry.get("value")), []).append(entry)
+    return [{**runs[0], "write_tps": round(statistics.median(r["write_tps"] for r in runs), 2),
+             "runs": len(runs)} for runs in groups.values()]
+
+
 def recommend_mode(entries: list, profile=None) -> dict:
     """A mode's settings from its answers: the fewest threads, cores and
     RAM that kept full speed, and the GPU layer count that wrote fastest
@@ -347,6 +378,7 @@ def recommend_mode(entries: list, profile=None) -> dict:
 
     rec = {}
     speed = lambda e: e.get("write_tps") or 0
+    entries = settled(entries)
 
     threads = [e for e in entries if e.get("stage") == "threads" and e.get("write_tps")]
     if not threads:
@@ -996,18 +1028,24 @@ class BenchmarkRunner:
                 repeat["value"] = entry["value"]
                 return repeat
 
+            def measure_step(stage, label, step_caps, forced, value, tried):
+                """One setting: run once, or two or three times when the
+                first run is slow or near the line (see runs_for); its
+                speed is the median of those runs."""
+                runs = [ask(stage, label, step_caps, forced)]
+                runs[0]["value"] = value
+                best = max([t.get("write_tps") or 0 for t in tried] + [runs[0].get("write_tps") or 0])
+                for number in range(2, runs_for(runs[0].get("write_tps"), best) + 1):
+                    runs.append(again(runs[0], stage, f"{label} (run {number})", step_caps, forced))
+                speeds = [r["write_tps"] for r in runs if r.get("write_tps")]
+                return {**runs[0], "write_tps": statistics.median(speeds) if speeds else None}
+
             def step(stage, values, setting, caps_for, forced=None, baseline=None):
                 tried = [baseline] if baseline else []
                 for value in values:
-                    entry = ask(stage, setting(value), caps_for(value), forced)
-                    entry["value"] = value
-                    tried.append(entry)
+                    tried.append(measure_step(stage, setting(value), caps_for(value), forced, value, tried))
                     if slowed(tried, "write_tps"):
-                        repeat = again(entry, stage, setting(value) + " (again)", caps_for(value), forced)
-                        if (repeat.get("write_tps") or 0) > (entry.get("write_tps") or 0):
-                            tried[-1] = repeat
-                        if slowed(tried, "write_tps"):
-                            break
+                        break
 
             # 1. Threads, from every thread down.
             step("threads", thread_steps(hardware, floor=floors["cpu_threads"]),
@@ -1026,15 +1064,9 @@ class BenchmarkRunner:
             if profile:
                 tried = []
                 for layers in layer_steps_up(profile, hardware.get("vram_gb")):
-                    entry = ask("gpu", f"{layers} GPU layers", caps, forced=layers)
-                    entry["value"] = layers
-                    tried.append(entry)
+                    tried.append(measure_step("gpu", f"{layers} GPU layers", caps, layers, layers, tried))
                     if slowed(tried, "write_tps"):
-                        repeat = again(entry, "gpu", f"{layers} GPU layers (again)", caps, forced=layers)
-                        if (repeat.get("write_tps") or 0) > (entry.get("write_tps") or 0):
-                            tried[-1] = repeat
-                        if slowed(tried, "write_tps"):
-                            break
+                        break
             rec = recommend_mode(entries, profile)
             forced = rec.get("gpu_layers")
 

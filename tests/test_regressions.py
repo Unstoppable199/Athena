@@ -6074,6 +6074,26 @@ check("a mode keeps Ollama's own split when forcing layers is slower",
           + [{"stage": "gpu", "value": "ollama", "write_tps": 29.0},
              {"stage": "gpu", "value": 16, "write_tps": 17.0}], _gemma12))
 
+check("a step near the 5% line is measured three times, a clear slowdown twice",
+      _bench.runs_for(21.1, 22.2) == 3            # 5% slower: on the line
+      and _bench.runs_for(21.4, 22.2) == 3        # 3.6% slower: near it
+      and _bench.runs_for(18.0, 22.2) == 2        # 19% slower: confirm once
+      and _bench.runs_for(22.0, 22.2) == 1        # 1% slower: clearly fine
+      and _bench.runs_for(None, 22.2) == 1)
+# Balanced's real cores runs: 6 cores once at 20.75 and twice more near it.
+_cores_runs = [
+    {"stage": "threads", "value": 4, "write_tps": 20.0},
+    {"stage": "cores", "value": None, "write_tps": 22.0},
+    {"stage": "cores", "value": 12, "write_tps": 22.2},
+    {"stage": "cores", "value": 8, "write_tps": 21.4},
+    {"stage": "cores", "value": 6, "write_tps": 20.75},
+    {"stage": "cores", "value": 6, "write_tps": 21.5},
+    {"stage": "cores", "value": 6, "write_tps": 21.3},
+]
+check("a setting is judged on the median of its runs, not its luckiest or unluckiest one",
+      _bench.recommend_mode(_cores_runs)["cores"] == 6
+      and _bench.recommend_mode(_cores_runs[:5])["cores"] == 8)
+
 # Applied per mode: Balanced and Max share a model but keep their own settings.
 _tune_dir8 = Path(_btf.mkdtemp())
 _real_tfile8, _real_hw8 = _tuning.TUNING_FILE, _rl.hardware
