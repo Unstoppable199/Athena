@@ -1595,6 +1595,42 @@ class Planner:
         return "\n".join(lines)
 
     @classmethod
+    def _build_earlier_context(cls, earlier):
+        """The earlier lookup the Current User Request refers back to.
+
+        It is usually outside the six messages of Conversation History,
+        which is why the reference failed: "the same amount" had nothing
+        to resolve against.
+        """
+
+        if not isinstance(earlier, dict) or not earlier.get("steps"):
+            return ""
+
+        steps = "\n".join(
+            f"- {step.get('type')} "
+            f"{json.dumps(step.get('args', {}), sort_keys=True, default=str)}"
+            for step in earlier["steps"]
+            if isinstance(step, dict)
+        )
+        answer = cls._clean_text(earlier.get("answer"))
+
+        return f"""
+----------------------------------------
+
+EARLIER REQUEST REFERRED TO:
+
+User: {cls._clean_text(earlier.get("request"))}
+Steps that answered it:
+{steps}
+{"Athena: " + answer if answer else ""}
+
+The Current User Request refers back to this earlier request. Resolve
+"the same amount", "that city", "the same company" and similar phrases
+from it. Reuse the same capability and keep every argument the Current
+User Request does not change; change only what it asks to change.
+"""
+
+    @classmethod
     def _summarize_web_result(cls, result):
         data = result.get("data", [])
 
@@ -1924,6 +1960,7 @@ class Planner:
         message,
         executed=None,
         must_calculate=False,
+        earlier=None,
     ):
         if executed is None:
             executed = []
@@ -1969,6 +2006,8 @@ KNOWN FILE:
             executed
         )
 
+        earlier_context = self._build_earlier_context(earlier)
+
         if executed:
             instruction = (
                 "Decide whether STEPS SO FAR contain enough information "
@@ -2012,6 +2051,12 @@ KNOWN FILE:
         allowed = self._allowed_tools(
             message, executed=executed, must_calculate=must_calculate
         )
+        # The tool that answered the earlier request stays available:
+        # "what would the same amount be in euros" names no currency
+        # pair, so the domain filter alone could leave the exchange out.
+        for previous in (earlier or {}).get("steps") or []:
+            if previous.get("type") in CAPABILITY_TYPES_TOOLS_ONLY:
+                allowed.add(previous["type"])
         system_prompt = self._system_prompt_for(allowed)
         schema = self._schema_for(allowed)
 
@@ -2023,7 +2068,7 @@ Today's date:
 Conversation History:
 
 {conversation if conversation else "(No previous conversation.)"}
-{file_context}
+{earlier_context}{file_context}
 {steps_context}
 ----------------------------------------
 

@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import time
+from datetime import date
 
 from services.code_service import CodeService
 from services.filesystem import FilesystemService
@@ -20,6 +21,62 @@ from services.web_service import WebService
 
 # Lookups that return a figure rather than pages to read.
 _LIVE_DATA_TOOLS = {"weather.current", "finance.quote", "finance.exchange"}
+
+_MONTHS = {
+    name: number for number, names in enumerate((
+        ("jan", "january"), ("feb", "february"), ("mar", "march"),
+        ("apr", "april"), ("may",), ("jun", "june"), ("jul", "july"),
+        ("aug", "august"), ("sep", "sept", "september"), ("oct", "october"),
+        ("nov", "november"), ("dec", "december"),
+    ), start=1) for name in names
+}
+_MONTH = r"(?P<mon>" + "|".join(sorted(_MONTHS, key=len, reverse=True)) + r")\.?"
+_PAGE_DATES = (
+    re.compile(_MONTH + r"\s+(?P<day>\d{1,2}),?\s+(?P<year>20\d\d)\b", re.IGNORECASE),
+    re.compile(r"\b(?P<day>\d{1,2})\s+" + _MONTH + r",?\s+(?P<year>20\d\d)\b", re.IGNORECASE),
+    re.compile(r"\b(?P<year>20\d\d)-(?P<month>\d\d)-(?P<day>\d\d)\b"),
+)
+
+
+def _latest_page_date(page, today=None):
+    """The latest date, up to today, in a page's title, snippet or lead."""
+
+    today = today or date.today()
+    text = " ".join((
+        str(page.get("title") or ""),
+        str(page.get("snippet") or ""),
+        str(page.get("content") or "")[:600],
+    ))
+    found = []
+    for pattern in _PAGE_DATES:
+        for match in pattern.finditer(text):
+            parts = match.groupdict()
+            try:
+                month = (
+                    int(parts["month"]) if parts.get("month")
+                    else _MONTHS[parts["mon"].casefold()]
+                )
+                found.append(date(int(parts["year"]), month, int(parts["day"])))
+            except (KeyError, ValueError):
+                continue
+    found = [day for day in found if day <= today]
+    return max(found) if found else None
+
+
+def _newest_first(pages, today=None):
+    """Dated pages newest first; undated ones after, in their order.
+
+    "The most recent Grand Prix" retrieved result pages for two races a
+    week apart, the older one first and mentioned more often, and every
+    mode answered with the older race.
+    """
+
+    dated = [(page, _latest_page_date(page, today)) for page in pages]
+    ordered = sorted(
+        range(len(dated)),
+        key=lambda i: (dated[i][1] is None, -(dated[i][1] or date.min).toordinal(), i),
+    )
+    return [dated[i][0] for i in ordered]
 
 
 def _live_data_fallback_query(tool, args):
@@ -529,7 +586,11 @@ class ExecutionManager:
 
         result = {
             "success": True,
-            "data": self._deduplicate_pages(all_pages),
+            "data": (
+                _newest_first(self._deduplicate_pages(all_pages))
+                if args.get("newest_first")
+                else self._deduplicate_pages(all_pages)
+            ),
             "queries": queries,
             "category": category,
         }

@@ -9,7 +9,7 @@ import re
 import subprocess
 import threading
 from difflib import get_close_matches
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -35,7 +35,9 @@ from core.execution_manager import ExecutionManager
 from core.prompt_builder import PromptBuilder
 from core.router import (
     asks_current_datetime,
+    asks_to_write_and_run,
     challenges_last_lookup,
+    earlier_lookup_referenced,
     is_active_file_request,
     is_recency_request,
     looks_arithmetic,
@@ -443,6 +445,29 @@ def _fix_stale_query_year(query: str, message: str = "") -> str:
     return f"{query} {today.strftime('%d %B %Y')}".strip()
 
 
+_RESULT_QUESTION_WORDS = re.compile(
+    r"\b(?:who|what|which|when|where|did|does|do|was|were|is|are|the|a|an|"
+    r"won|win|wins|winner|winners|result|results|score|of|in|tell|me|"
+    r"most|recent|recently|latest|last|newest|current|just|today|yesterday|"
+    r"this|week|weekend|month|year)\b|\b\d{1,2}(?:st|nd|rd|th)\b",
+    re.IGNORECASE,
+)
+
+
+_MOTORSPORT_RE = re.compile(
+    r"\b(?:grand\s+prix|formula\s*(?:1|one|e)|f1|motogp|nascar|indycar|rally)\b",
+    re.IGNORECASE,
+)
+
+
+def _result_subject(message: str) -> str:
+    """The event a result question is about: "Formula 1 Grand Prix"."""
+
+    subject = _RESULT_QUESTION_WORDS.sub(" ", message or "")
+    subject = re.sub(r"[^\w\s+#'-]", " ", subject)
+    return " ".join(subject.split())
+
+
 def _prepare_search_step(step: dict, message: str) -> dict:
     """Keep recency-marked searches anchored to today's real date.
 
@@ -471,7 +496,10 @@ def _prepare_search_step(step: dict, message: str) -> dict:
     hints = {
         "weather": r"\b(?:weather|forecast|temperature|rain|snow|humidity)\b",
         "finance": r"\b(?:stock|share|ticker|market|exchange rate|currency|forex)\b",
-        "sports": r"\b(?:sport|match|game|tournament|cup|league|fifa|uefa|nba|nfl|cricket|football)\b",
+        "sports": (
+            r"\b(?:sport|match|game|tournament|cup|league|fifa|uefa|nba|nfl|cricket|football|"
+            r"grand prix|formula (?:1|one)|f1|motogp|nascar|indycar)\b"
+        ),
     }
     hinted = next(
         (name for name, pattern in hints.items() if re.search(pattern, text)),
@@ -520,6 +548,27 @@ def _prepare_search_step(step: dict, message: str) -> dict:
         if re.search(r"\bfifa\b", text):
             candidates.append(f"site:fifa.com {primary} final result")
 
+        # "Who won the most recent Formula 1 Grand Prix?" searched for
+        # "most recent ... winner 20 October 2026" and got season tables
+        # and a driver's Wikipedia page; the answers named a race from
+        # earlier in the month, or the latest race without its winner.
+        # Result pages carry the event's month, so a query in that shape
+        # returns each recent race's own result page, dated.
+        if is_recency_request(message):
+            subject = _result_subject(message)
+            if subject:
+                # Without "race", a Grand Prix query returned driver
+                # biographies and the season calendar instead.
+                noun = "race result" if _MOTORSPORT_RE.search(subject) else "result"
+                today = datetime.now()
+                dated = [f"{subject} {noun} {today.strftime('%B %Y')}"]
+                if today.day <= 10:
+                    previous = today.replace(day=1) - timedelta(days=1)
+                    dated.append(f"{subject} {noun} {previous.strftime('%B %Y')}")
+                candidates = dated + candidates
+            # Several recent events come back; the latest goes first.
+            args["newest_first"] = True
+
         existing = {str(query).casefold() for query in variants}
         for candidate in candidates:
             if candidate.casefold() not in existing:
@@ -540,6 +589,77 @@ def _prepare_search_step(step: dict, message: str) -> dict:
         ]
 
     return prepared
+
+
+# Lookups worth remembering past the previous turn: live data whose
+# arguments a later "same amount" or "that city" can refer back to.
+_REMEMBERED_LOOKUPS = {
+    "weather.current", "finance.quote", "finance.exchange",
+    "web.search", "system.datetime",
+}
+LOOKUP_HISTORY_LIMIT = 8
+
+
+def _remember_lookup(state, message: str):
+    """Keep this turn's live lookup, with its request and answer."""
+
+    if not state.last_capabilities:
+        return
+
+    steps = [
+        copy.deepcopy(step) for step in state.last_capability_steps or []
+        if isinstance(step, dict) and step.get("type") in _REMEMBERED_LOOKUPS
+    ]
+    if not steps:
+        return
+
+    answer = ""
+    if state.messages and state.messages[-1].get("role") == "assistant":
+        answer = str(state.messages[-1].get("content") or "")[:600]
+
+    state.lookup_history = (list(state.lookup_history or []) + [{
+        "request": message,
+        "steps": steps,
+        "answer": answer,
+    }])[-LOOKUP_HISTORY_LIMIT:]
+
+
+def _fill_from_earlier(step: dict, earlier, message: str = ""):
+    """Fill arguments a back-reference left out from the lookup it means.
+
+    "The same amount in euros" changes only the target. The planner sees
+    the earlier request, but a small model still called finance.exchange
+    with no base or amount; whatever it did not set is carried over from
+    the earlier step of the same kind, and whatever it did set is kept.
+    """
+
+    if not earlier:
+        return step
+
+    for previous in earlier.get("steps") or []:
+        if previous.get("type") != step.get("type"):
+            continue
+
+        filled = copy.deepcopy(step)
+        args = filled.setdefault("args", {})
+        for name, value in (previous.get("args") or {}).items():
+            if args.get(name) in (None, "", []):
+                args[name] = copy.deepcopy(value)
+
+        # "The same amount" is the earlier amount even when the planner
+        # wrote one of its own: Max converted 1 USD and reported a rate.
+        if (
+            "amount" in (previous.get("args") or {})
+            and re.search(r"\b(?:same|that)\s+(?:amount|sum|figure)\b",
+                          message or "", re.IGNORECASE)
+        ):
+            args["amount"] = copy.deepcopy(previous["args"]["amount"])
+
+        if filled != step:
+            print(f"[LOOKUP] filled from the earlier request -> {filled['args']}")
+        return filled
+
+    return step
 
 
 def _wants_detail(message: str) -> bool:
@@ -1798,6 +1918,11 @@ def _wants_built_document(message: str) -> bool:
     if _DO_NOT_RUN_RE.search(text):
         return False
 
+    # "Write a program ..., run it, and show me the output": the script
+    # is the point AND running it was asked for.
+    if asks_to_write_and_run(text):
+        return True
+
     return not _CODE_IS_THE_POINT_RE.search(text)
 
 
@@ -2542,6 +2667,65 @@ def _directory_from_message(message: str):
     return match.group("path").strip(" \t'\"") if match else None
 
 
+# File types a folder question can name, by what people call them.
+_FILE_KINDS = {
+    "c++": {".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h"},
+    "cpp": {".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h"},
+    "c": {".c", ".h"},
+    "c#": {".cs"},
+    "python": {".py"},
+    "javascript": {".js", ".mjs", ".cjs"},
+    "typescript": {".ts", ".tsx"},
+    "java": {".java"},
+    "rust": {".rs"},
+    "html": {".html", ".htm"},
+    "css": {".css"},
+    "markdown": {".md"},
+    "json": {".json"},
+    "text": {".txt"},
+    "pdf": {".pdf"},
+    "word": {".doc", ".docx"},
+    "excel": {".xls", ".xlsx"},
+    "csv": {".csv"},
+}
+
+_FILE_KIND_RE = re.compile(
+    r"(?:^|[\s(\"'])(?P<kind>c\+\+|c#|"
+    + "|".join(sorted((k for k in _FILE_KINDS if k not in {"c++", "c#"}), key=len, reverse=True))
+    + r"|\.[a-z0-9]{1,5})\s+(?:source\s+|code\s+)?files?\b",
+    re.IGNORECASE,
+)
+
+_EACH_FILE_RE = re.compile(
+    r"\bwhat\s+(?:does|do)\s+(?:each|every|they|them|these|those)\b"
+    r"|\beach\s+(?:one|file|of\s+them)\s+(?:does|do|is\s+for)\b"
+    r"|\b(?:describe|summari[sz]e|explain)\s+(?:each|every|them|these|those)\b"
+    r"|\bone\s+line\s+(?:each|per\s+file|for\s+each)\b",
+    re.IGNORECASE,
+)
+
+# Each file is a full read in the evidence; a handful keeps the prompt
+# inside a small model's context.
+MAX_DESCRIBED_FILES = 6
+
+
+def _listed_file_kind(message: str):
+    """Extensions for a file type the request names ("C++ files")."""
+
+    match = _FILE_KIND_RE.search(message or "")
+    if not match:
+        return None
+
+    kind = match.group("kind").casefold()
+    if kind.startswith("."):
+        return {kind}
+    return _FILE_KINDS.get(kind)
+
+
+def _describes_each_file(message: str) -> bool:
+    return bool(_EACH_FILE_RE.search(message or ""))
+
+
 _RUN_REQUEST = re.compile(
     r"^\s*(?:hey\s+athena[,\s]+)?(?:please\s+)?(?:(?:can|could|would|will)\s+(?:you|u)\s+)?"
     r"(?:please\s+)?(?:run|execute|test)\b",
@@ -2738,6 +2922,54 @@ def _prepare_generation_step(step: dict, message: str) -> dict:
         "finished path after saving it."
     ).strip()
     return prepared
+
+
+def _ran_program_answer(message: str, steps: list, results: list):
+    """The program and its real output, when the user asked to run it.
+
+    Both are exact: the code is what was executed and the output is the
+    subprocess's stdout. Handed to the response model instead, Max
+    rejected its own correct prime list and replied that the script
+    "didn't produce a usable result".
+    """
+
+    if not asks_to_write_and_run(message):
+        return None
+
+    run = next(
+        (index for index in range(len(steps) - 1, -1, -1)
+         if steps[index].get("type") in {"python.run", "code.run"}),
+        None,
+    )
+    if run is None or not results[run].get("success", True):
+        return None
+
+    data = results[run].get("data") or {}
+    stdout = str(data.get("stdout") or "").strip()
+    if data.get("return_code") != 0 or not stdout:
+        return None
+
+    args = steps[run].get("args") or {}
+    path = None
+    if steps[run]["type"] == "code.run":
+        code = str(args.get("code") or "")
+    else:
+        path = args.get("path")
+        try:
+            code = Path(path).read_text(encoding="utf-8")
+        except (OSError, TypeError, ValueError):
+            code = ""
+
+    lines = code.strip().splitlines()
+    parts = []
+    if lines and len(lines) <= 80:
+        intro = f"Here is the program (saved to {path}):" if path else "Here is the program:"
+        parts.append(intro + "\n" + "\n".join(lines))
+    elif path:
+        parts.append(f"I saved the program to {path}.")
+    parts.append("I ran it, and it printed:\n" + stdout)
+
+    return "\n\n".join(parts), path
 
 
 def _completed_artifact_answer(steps: list, results: list):
@@ -2973,6 +3205,13 @@ def _structured_result_answer(message: str, step: dict, result: dict):
         )
 
     if tool == "filesystem.list" and isinstance(data, list):
+        if result.get("filtered_to"):
+            kinds = ", ".join(result["filtered_to"])
+            if not data:
+                return f"There are no {kinds} files in that directory."
+            return f"Matching files ({kinds}):\n" + "\n".join(
+                str(item.get("name")) for item in data if isinstance(item, dict)
+            )
         if not data:
             return "That directory is empty."
         lines = [
@@ -3297,6 +3536,7 @@ Treat them as things the user already told you."""
             last_capability_steps=copy.deepcopy(
                 self.state.last_capability_steps
             ),
+            lookup_history=copy.deepcopy(self.state.lookup_history),
         ))
 
     def load_conversation(self, conversation_id: str) -> bool:
@@ -3327,6 +3567,7 @@ Treat them as things the user already told you."""
             last_capability_steps=copy.deepcopy(
                 saved.last_capability_steps
             ),
+            lookup_history=copy.deepcopy(saved.lookup_history),
         )
 
         print(f"[STORE] reopened {saved.id} ({len(saved.messages)} messages)")
@@ -3569,6 +3810,58 @@ ANSWER
 
         self.planner_model.complete("You are a test.", "ping", num_predict=50)
 
+    def _expand_listing(self, request: str, steps: list, results: list, executed: list):
+        """Narrow a folder listing to the file type asked about, and read
+        each match when the request asks what each one does.
+
+        "Which C++ files are in C:\\Projects\\AI, and what does each one
+        do?" listed the folder and stopped there - filesystem.list is a
+        one-shot step - so every mode answered with the whole directory,
+        .env and .venv included, and described nothing.
+        """
+
+        extensions = _listed_file_kind(request)
+        if not extensions:
+            return
+
+        for index, (step, result) in enumerate(list(zip(steps, results))):
+            if (
+                step.get("type") != "filesystem.list"
+                or not result.get("success")
+                or not isinstance(result.get("data"), list)
+            ):
+                continue
+
+            matches = [
+                item for item in result["data"]
+                if isinstance(item, dict)
+                and item.get("type") == "file"
+                and Path(str(item.get("name"))).suffix.casefold() in extensions
+            ]
+            narrowed = {**result, "data": matches, "filtered_to": sorted(extensions)}
+            results[index] = narrowed
+            for item in executed:
+                if item.get("step") is step:
+                    item["result"] = narrowed
+            print(f"[LIST] kept {len(matches)} {'/'.join(sorted(extensions))} file(s)")
+
+            if not matches or not _describes_each_file(request):
+                return
+
+            folder = Path(str(step.get("args", {}).get("path") or ""))
+            for item in matches[:MAX_DESCRIBED_FILES]:
+                read_step = {
+                    "type": "filesystem.read",
+                    "args": {"path": str(folder / item["name"])},
+                }
+                PROGRESS.used("filesystem.read")
+                PROGRESS.set(_STEP_STAGES.get("filesystem.read", "Working"))
+                read_result = self.executor.execute({"steps": [read_step]})[0]
+                steps.append(read_step)
+                results.append(read_result)
+                executed.append({"step": read_step, "result": read_result})
+            return
+
     def _update_file_state(self, step: dict, result: dict, message: str = None):
         """Keep file-selection state in sync with what actually ran.
 
@@ -3660,6 +3953,7 @@ ANSWER
             PROGRESS.finish_turn()
 
             working.last_capabilities = list(PROGRESS.tools[tool_offset:])
+            _remember_lookup(working, message)
             self.state = working
 
             try:
@@ -3893,11 +4187,22 @@ ANSWER
                 "args": {"path": self.state.last_file_path},
             }
 
+        # "Going back to the currency question: the same amount in
+        # euros?" continues a lookup from further back than the router
+        # or the planner can see. It is a lookup, not chat and not a
+        # fresh calculation, and the planner is shown what it refers to.
+        earlier = None if forced_step else earlier_lookup_referenced(
+            self.state, message
+        )
+        if earlier:
+            print(f"[LOOKUP] refers back to: {earlier.get('request')!r}")
+            pending_route = True
+
         # A lookup question with nothing to look up ("what's the
         # weather"). Asked back before routing: the answer is fixed text,
         # and routing first spent one or two model calls to reach it.
         # (Why this check exists at all is explained further down.)
-        if not forced_step:
+        if not forced_step and not earlier:
 
             missing = missing_subject_question(message)
 
@@ -4249,6 +4554,7 @@ Return only the answer.""",
             decision = self.planner.plan_step(
                 self.state, grounding_request, executed,
                 must_calculate=must_calculate,
+                **({"earlier": earlier} if earlier else {}),
             )
 
             if decision.get("error"):
@@ -4268,6 +4574,7 @@ Return only the answer.""",
 
             step = _prepare_generation_step(step, grounding_request)
             step = _prepare_search_step(step, grounding_request)
+            step = _fill_from_earlier(step, earlier, grounding_request)
 
             if must_calculate and step.get("type") == "code.run":
                 proportional_step = _proportional_scaling_step(
@@ -4576,6 +4883,8 @@ Return only the answer.""",
                 # than adding a genuinely different capability.
                 break
 
+        self._expand_listing(grounding_request, steps, results, executed)
+
         plan = {"steps": steps}
 
         print("\nPLAN:")
@@ -4677,6 +4986,20 @@ Return only the answer.""",
             self.state.last_capabilities = [step["type"] for step in steps]
             self.state.last_capability_steps = copy.deepcopy(steps)
             print("[ANSWER] confirmed the generated artifact on disk")
+            print(f"[STATE] messages now: {len(self.state.messages)} total")
+            return answer
+
+        ran_program = _ran_program_answer(grounding_request, steps, results)
+        if ran_program:
+            answer, program_path = ran_program
+            self.state.last_sources = (
+                _source_records([program_path], results) if program_path else []
+            )
+            self.state.messages.append({"role": "user", "content": message})
+            self.state.messages.append({"role": "assistant", "content": answer})
+            self.state.last_capabilities = [step["type"] for step in steps]
+            self.state.last_capability_steps = copy.deepcopy(steps)
+            print("[ANSWER] reported the program and its real output")
             print(f"[STATE] messages now: {len(self.state.messages)} total")
             return answer
 

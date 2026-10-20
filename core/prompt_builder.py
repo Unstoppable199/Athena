@@ -264,6 +264,8 @@ Standard Error:
 
 ========== FILE ==========
 
+Path: {step.get("args", {}).get("path")}
+
                 {_tag_file_lines(result["data"], origin=step.get("args", {}).get("path"))}
 
 """

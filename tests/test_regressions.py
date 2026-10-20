@@ -916,7 +916,9 @@ _agent_source = (_Path_missing_subject(__file__).resolve().parent.parent
 _agent_text = _agent_source.read_text(encoding="utf-8")
 
 _guard = _re_missing_subject.search(
-    r"if not forced_step:\s*\n\s*missing = missing_subject_question\(message\)",
+    # "and not earlier": a back-reference already names its subject
+    # through the earlier lookup it points at.
+    r"if not forced_step(?: and not earlier)?:\s*\n\s*missing = missing_subject_question\(message\)",
     _agent_text,
 )
 
@@ -6198,6 +6200,285 @@ finally:
     _tuning._cache = None
     _webapp._ultra_writer, _webapp._model_layout = _real_writer6, _real_layout6
     _shutil.rmtree(_mode_dir, ignore_errors=True)
+
+# ----------------------------------------------------------------
+# Showcase run, 2026-10-20: four failures shared by every mode
+# ----------------------------------------------------------------
+print("\n--- showcase: earlier-turn references ---")
+
+# "How much is 250 US dollars in Indian rupees today?", then eight other
+# turns, then "Going back to the currency question: what would the same
+# amount be in euros?". The planner's six-message window no longer held
+# the currency question: Fast converted the compound-interest total,
+# Balanced called finance.exchange with no currencies and Max converted
+# one dollar.
+import shutil
+import tempfile
+from core.router import Router, earlier_lookup_referenced, asks_to_write_and_run
+from core.planner import Planner as _ShowcasePlanner
+
+_EXCHANGE_DATA = {
+    "base": "USD", "target": "INR", "rate": 88.1, "amount": 250,
+    "converted": 22025.0, "rates_published": "2026-10-19",
+}
+_ref_executor = _TypeExecutor({
+    "finance.exchange": {"success": True, "data": _EXCHANGE_DATA},
+    "finance.quote": {"success": True, "data": {
+        "symbol": "NVDA", "name": "NVIDIA", "price": 190.0, "currency": "USD",
+    }},
+})
+_ref_agent = build_agent(
+    FakePlanner([
+        {"type": "finance.exchange", "args": {"base": "USD", "target": "INR", "amount": 250}},
+    ]),
+    _ref_executor, FakeModel({}),
+)
+_ref_agent.respond("How much is 250 US dollars in Indian rupees today?")
+_ref_agent.planner = FakePlanner([{"type": "finance.quote", "args": {"symbol": "NVDA"}}])
+_ref_agent.respond("How is Nvidia's share price doing today?")
+check("each live lookup is remembered with the request that ran it",
+      [e["request"] for e in _ref_agent.state.lookup_history] == [
+          "How much is 250 US dollars in Indian rupees today?",
+          "How is Nvidia's share price doing today?",
+      ] and _ref_agent.state.lookup_history[0]["steps"][0]["args"]["amount"] == 250,
+      f"got: {_ref_agent.state.lookup_history}")
+
+# Push the currency question well outside the planner's window.
+for _filler in range(8):
+    _ref_agent.state.messages += [
+        {"role": "user", "content": f"Write line {_filler} of a poem."},
+        {"role": "assistant", "content": "A line of verse."},
+    ]
+
+_ref_q = "Going back to the currency question: what would the same amount be in euros?"
+_referenced = earlier_lookup_referenced(_ref_agent.state, _ref_q)
+check("'going back to the currency question' finds the exchange, not the newer quote",
+      _referenced is not None
+      and _referenced["steps"][0]["type"] == "finance.exchange",
+      f"got: {_referenced}")
+check("a message without a back-reference refers to nothing earlier",
+      earlier_lookup_referenced(_ref_agent.state, "What is 250 dollars in euros?") is None)
+check("a back-reference to something that was not a lookup is left alone",
+      earlier_lookup_referenced(_ref_agent.state, "Write the same poem as before, but sadder.") is None)
+
+
+class _EarlierPlanner:
+    """A weak planner: names only the new target currency."""
+
+    def __init__(self):
+        self.earlier = None
+        self.steps = [{"type": "finance.exchange", "args": {"target": "EUR"}}]
+
+    def plan_step(self, state, message, executed=None, must_calculate=False, earlier=None):
+        self.earlier = earlier
+        self.must_calculate = must_calculate
+        if self.steps:
+            return {"done": False, "step": self.steps.pop(0)}
+        return {"done": True}
+
+
+_ref_agent.planner = _EarlierPlanner()
+# Chat is what the router must NOT decide for it; a calculation is
+# what Fast did with it.
+_ref_agent.router = FakeRouter("chat")
+_ref_executor.calls.clear()
+_ref_agent.respond(_ref_q)
+_eur_step = _ref_executor.calls[-1] if _ref_executor.calls else {}
+check("the back-reference is planned as a lookup and the planner is shown it",
+      _ref_agent.planner.earlier is not None
+      and not _ref_agent.planner.must_calculate
+      and _eur_step.get("type") == "finance.exchange",
+      f"got: {_eur_step}")
+check("the same amount in euros converts 250 USD to EUR",
+      _eur_step.get("args") == {"base": "USD", "target": "EUR", "amount": 250},
+      f"got: {_eur_step.get('args')}")
+
+
+class _CapturePlannerModel:
+    def __init__(self):
+        self.prompts = []
+
+    def complete(self, system, message, schema=None, num_predict=None, think=False):
+        self.prompts.append((system, message, schema))
+        return _json.dumps({"done": False, "step": {
+            "type": "finance.exchange",
+            "args": {"base": "USD", "target": "EUR", "amount": 250},
+        }})
+
+
+_capture = _CapturePlannerModel()
+_ref_decision = _ShowcasePlanner(_capture).plan_step(
+    _ref_agent.state, _ref_q, earlier=_referenced,
+)
+_planner_prompt = _capture.prompts[-1][1]
+check("the planner prompt holds the earlier request and its arguments",
+      "EARLIER REQUEST REFERRED TO" in _planner_prompt
+      and "How much is 250 US dollars in Indian rupees today?" in _planner_prompt
+      and '"amount": 250' in _planner_prompt,
+      f"got: {_planner_prompt[:600]}")
+check("the earlier request's tool stays in the planner's tool set",
+      "finance.exchange" in _capture.prompts[-1][2]["properties"]["step"]["properties"]["type"]["enum"]
+      and _ref_decision.get("step", {}).get("type") == "finance.exchange")
+
+print("\n--- showcase: describing each file of a type ---")
+
+# "Which C++ files are in C:\Projects\AI, and what does each one do?
+# One line each." listed the whole folder - .env, .venv and all - and
+# stopped there in every mode.
+_cpp_dir = Path(tempfile.mkdtemp(prefix="athena-cpp-"))
+for _name, _body in (
+    ("infix_to_postfix.cpp", "// Converts an infix expression to postfix with a stack.\nint main() {}\n"),
+    ("reverse_list.cpp", "// Reverses a linked list in groups of k nodes.\nint main() {}\n"),
+    ("notes.py", "print('not C++')\n"),
+    (".env", "SECRET=do-not-read\n"),
+):
+    (_cpp_dir / _name).write_text(_body, encoding="utf-8")
+(_cpp_dir / "core").mkdir()
+
+
+class _FolderExecutor:
+    def __init__(self):
+        self.calls = []
+        from services.filesystem import FilesystemService
+        self.fs = FilesystemService()
+
+    def execute(self, plan):
+        step = plan["steps"][0]
+        self.calls.append(step)
+        if step["type"] == "filesystem.list":
+            return [self.fs.list(step["args"]["path"])]
+        return [self.fs.read(step["args"]["path"])]
+
+
+_cpp_question = f"Which C++ files are in {_cpp_dir}, and what does each one do? One line each."
+_folder_exec = _FolderExecutor()
+_cpp_agent = build_agent(
+    FakePlanner([{"type": "filesystem.list", "args": {"path": str(_cpp_dir)}}]),
+    _folder_exec,
+    FakeModel({"evidence": [], "answer": "unused"}),
+)
+_cpp_answer = _cpp_agent.respond(_cpp_question)
+_read_names = [Path(c["args"]["path"]).name for c in _folder_exec.calls
+               if c["type"] == "filesystem.read"]
+check("each C++ file in the folder is read, and nothing else is",
+      sorted(_read_names) == ["infix_to_postfix.cpp", "reverse_list.cpp"],
+      f"read: {_read_names}")
+check("the answer is not a dump of the whole directory",
+      not _cpp_answer.startswith("Directory contents") and ".env" not in _cpp_answer
+      and "do-not-read" not in _cpp_answer,
+      f"got: {_cpp_answer!r}")
+
+_list_only = build_agent(
+    FakePlanner([{"type": "filesystem.list", "args": {"path": str(_cpp_dir)}}]),
+    _FolderExecutor(), FakeModel({}),
+).respond(f"Which C++ files are in {_cpp_dir}?")
+check("asked only which C++ files there are, just those are listed",
+      "infix_to_postfix.cpp" in _list_only and "reverse_list.cpp" in _list_only
+      and "notes.py" not in _list_only and ".env" not in _list_only,
+      f"got: {_list_only!r}")
+shutil.rmtree(_cpp_dir, ignore_errors=True)
+
+print("\n--- showcase: write it AND run it ---")
+
+# Fast answered "write a program ..., run it, and show me the output"
+# from chat and invented the output; Max ran it and then rejected its
+# own correct output as "not a usable result".
+_prime_q = ("Write a Python program that prints the first 15 prime numbers, "
+            "run it, and show me the output.")
+check("'write a program ..., run it' asks to write and run",
+      asks_to_write_and_run(_prime_q))
+check("'write a program, but don't run it' does not",
+      not asks_to_write_and_run("Write a program that prints primes, but don't run it."))
+check("'write a program that prints primes' alone does not",
+      not asks_to_write_and_run("Write a Python program that prints the first 15 primes."))
+
+
+class _NoCallModel:
+    def complete(self, *args, **kwargs):
+        raise AssertionError("the router asked the model")
+
+
+check("the router sends a write-and-run request to a capability without asking the model",
+      Router(_NoCallModel()).route(ConversationState(), _prime_q) == "capability")
+
+_prime_dir = Path(tempfile.mkdtemp(prefix="athena-primes-"))
+_prime_path = _prime_dir / "primes.py"
+_prime_code = "primes = [2, 3, 5]\nprint(primes)\n"
+_prime_stdout = "[2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]\n"
+
+
+class _PrimeExecutor:
+    def __init__(self):
+        self.calls = []
+
+    def execute(self, plan):
+        step = plan["steps"][0]
+        self.calls.append(step)
+        if step["type"] == "code.generate":
+            _prime_path.write_text(_prime_code, encoding="utf-8")
+            return [{"success": True, "data": {"path": str(_prime_path), "bytes_written": 30}}]
+        return [{"success": True, "data": {
+            "stdout": _prime_stdout, "stderr": "", "return_code": 0,
+        }}]
+
+
+_prime_exec = _PrimeExecutor()
+_prime_answer = build_agent(
+    FakePlanner([{"type": "code.generate", "args": {
+        "path": str(_prime_path), "spec": "print the first 15 primes",
+    }}]),
+    _prime_exec,
+    FakeModel({"evidence": [], "answer": "The script didn't produce a usable result."}),
+).respond(_prime_q)
+check("the generated program is run without asking the planner",
+      [c["type"] for c in _prime_exec.calls] == ["code.generate", "python.run"],
+      f"got: {[c['type'] for c in _prime_exec.calls]}")
+check("the answer shows the program and its real output",
+      _prime_stdout.strip() in _prime_answer and "primes = [2, 3, 5]" in _prime_answer
+      and "usable result" not in _prime_answer,
+      f"got: {_prime_answer!r}")
+shutil.rmtree(_prime_dir, ignore_errors=True)
+
+print("\n--- showcase: the most recent Grand Prix ---")
+
+# "Who won the most recent Formula 1 Grand Prix?" searched for "most
+# recent ... winner 20 October 2026": the planner's sports category was
+# reset to general because no sports word matched, and the pages were
+# season tables. Answers named an older race, or the latest without its
+# winner.
+from core.agent import _prepare_search_step as _showcase_prepare
+from core.execution_manager import _newest_first
+from datetime import date as _date, datetime as _datetime
+
+_f1_q = "Who won the most recent Formula 1 Grand Prix?"
+_f1_step = _showcase_prepare(
+    {"type": "web.search", "args": {
+        "query": "most recent Formula 1 Grand Prix winner 20 October 2026",
+        "category": "sports",
+    }},
+    _f1_q,
+)
+_f1_month = _datetime.now().strftime("%B %Y")
+check("a Grand Prix question stays a sports search, newest result first",
+      _f1_step["args"]["category"] == "sports" and _f1_step["args"].get("newest_first") is True,
+      f"got: {_f1_step['args']}")
+check("it searches for this month's race result by name",
+      _f1_step["args"]["queries"][0] == f"Formula 1 Grand Prix race result {_f1_month}",
+      f"got: {_f1_step['args'].get('queries')}")
+
+_f1_pages = [
+    {"title": "Bahrain Grand Prix in Malaysia 2026 - race result",
+     "snippet": "Oct 4, 2026 · Verstappen won in Sepang.", "content": ""},
+    {"title": "2026 RACE RESULTS", "snippet": "Grand Prix. Date. Winner.", "content": ""},
+    {"title": "Singapore Grand Prix 2026 - race result",
+     "snippet": "RACE RESULT 09 - 11 Oct 2026 Marina Bay", "content": ""},
+    {"title": "United States Grand Prix preview",
+     "snippet": "Oct 25, 2026 · Austin", "content": ""},
+]
+check("the latest race already run comes first; undated and future pages last",
+      [p["title"].split()[0] for p in _newest_first(_f1_pages, today=_date(2026, 10, 20))]
+      == ["Singapore", "Bahrain", "2026", "United"],
+      f"got: {[p['title'] for p in _newest_first(_f1_pages, today=_date(2026, 10, 20))]}")
 
 # ----------------------------------------------------------------
 print("\n" + "=" * 55)

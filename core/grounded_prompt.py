@@ -199,6 +199,12 @@ that exact event is stated somewhere in the evidence for it.
   dated one, prefer the dated one, but still only if you have no
   reason to think an even later dated event might exist elsewhere
   in the evidence.
+- If the evidence reports several completed events of the same
+  series on different dates, the answer is the one with the latest
+  date that is not after today - compare the dates rather than
+  choosing the event mentioned most often. Name the event and give
+  its outcome; an event without its winner or result does not answer
+  the question.
 - Do not confuse "this was reported recently" (an article's
   publish time) with "this event happened recently" - a live-blog
   or news-aggregator page published today can still be describing
@@ -405,7 +411,9 @@ for that exact event is stated somewhere in the evidence for it.
 If no date is attached anywhere in the retrieved information for
 that event, treat this the same as evidence being empty for the
 purposes of answering a "last/latest" question, even if the
-outcome itself is clearly stated.
+outcome itself is clearly stated. If several completed events of the
+same series are reported on different dates, answer with the one with
+the latest date that is not after today, and give its outcome.
 
 ----------------------------------------
 CONVERTING EVENT TIMES TO LOCAL TIME

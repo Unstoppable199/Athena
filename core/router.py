@@ -1046,6 +1046,113 @@ def continues_a_lookup(state, message: str) -> bool:
     )
 
 
+# "Write a Python program that prints the first 15 primes, run it, and
+# show me the output." The router classified it CALCULATE, its review
+# downgraded that to SAFE, and the chat path invented the output it
+# claimed to have run.
+_WRITE_CODE = re.compile(
+    r"\b(?:write|create|make|build|generate)\b[^.?!\r\n]{0,60}?"
+    r"\b(?:program|script|code|function)\b",
+    re.IGNORECASE,
+)
+_RUN_WHAT_WAS_WRITTEN = re.compile(
+    r"\b(?:run|execute|test)\s+(?:it|that|this|the\s+(?:program|script|code))\b"
+    r"|\b(?:and|then)\s+(?:run|execute)\b"
+    r"|\bshow\s+(?:me\s+)?(?:the|its|what\s+it)\s+(?:output|prints?)\b",
+    re.IGNORECASE,
+)
+_DO_NOT_RUN = re.compile(
+    r"\b(?:do\s+not|don'?t|dont|without)\s+(?:also\s+)?(?:run|execute|launch)",
+    re.IGNORECASE,
+)
+
+
+def asks_to_write_and_run(message: str) -> bool:
+    """Whether the user asks for code to be written AND executed."""
+
+    text = message or ""
+    return bool(
+        _WRITE_CODE.search(text)
+        and _RUN_WHAT_WAS_WRITTEN.search(text)
+        and not _DO_NOT_RUN.search(text)
+    )
+
+
+# "Going back to the currency question", "the same amount", "as
+# before". A message like this continues a lookup from further back
+# than the last turn, which the planner's six-message window and
+# last_capabilities cannot see.
+_EARLIER_REFERENCE = re.compile(
+    r"\b(?:going\s+back\s+to|back\s+to\s+(?:the|my|that|your)|"
+    r"(?:the|that|my)\s+(?:earlier|previous|original|first)\s+"
+    r"(?:question|request|one|lookup|conversion|search)|"
+    r"(?:asked|mentioned)\s+(?:earlier|before)|"
+    r"(?:the\s+)?same\s+(?:amount|sum|figure|money|city|place|location|"
+    r"stock|company|ticker|share|query|search|currency)|"
+    r"as\s+(?:before|earlier))\b",
+    re.IGNORECASE,
+)
+
+# What a reference names, mapped to the capability that answered it.
+_EARLIER_TOPICS = {
+    "finance.exchange": re.compile(
+        r"\b(?:currency|currencies|exchange|convert(?:ed|ing)?|conversion|"
+        r"amount|sum|money|dollars?|rupees?|euros?|pounds?|yen|usd|inr|eur|gbp)\b",
+        re.IGNORECASE,
+    ),
+    "finance.quote": re.compile(
+        r"\b(?:stock|shares?|ticker|company|price)\b", re.IGNORECASE,
+    ),
+    "weather.current": re.compile(
+        r"\b(?:weather|forecast|temperature|rain|city|place|location)\b",
+        re.IGNORECASE,
+    ),
+    "system.datetime": re.compile(
+        r"\b(?:time|clock|date|day|timezone)\b", re.IGNORECASE,
+    ),
+    "web.search": re.compile(
+        r"\b(?:search|news|result|winner|race|match)\b", re.IGNORECASE,
+    ),
+}
+
+
+def earlier_lookup_referenced(state, message: str):
+    """The earlier lookup a message explicitly refers back to, or None.
+
+    Asked "How much is 250 US dollars in Indian rupees?" and, ten turns
+    later, "going back to the currency question: what would the same
+    amount be in euros?", every mode failed. The original question had
+    long left the planner's six-message window, so one mode converted
+    the compound-interest total instead, one called the exchange with no
+    currencies at all, and one returned the rate for a single dollar.
+
+    Only an explicit back-reference counts, and the topic it names picks
+    which earlier lookup is meant. With no lookup topic named ("the same
+    poem as before") it is not about a lookup at all.
+    """
+
+    text = message or ""
+    history = getattr(state, "lookup_history", None) or []
+
+    if not history or not _EARLIER_REFERENCE.search(text):
+        return None
+
+    named = {
+        tool for tool, pattern in _EARLIER_TOPICS.items()
+        if pattern.search(text)
+    }
+
+    for entry in reversed(history):
+        tools = {
+            step.get("type") for step in entry.get("steps") or []
+            if isinstance(step, dict)
+        }
+        if tools & named:
+            return entry
+
+    return None
+
+
 def missing_subject_capability(message: str):
     """Capability awaiting a subject, or None when the request is complete."""
 
@@ -1398,6 +1505,12 @@ class Router:
         # about three files sitting on the Desktop.
         if not talking and _FILE_NAME_SIGNAL.search(message):
             print("[ROUTER OVERRIDE] names a file outright -> capability")
+            return "capability"
+
+        # Asked to run what it writes, the output has to come from a
+        # real run. Chat can only describe what the output would be.
+        if not talking and asks_to_write_and_run(message):
+            print("[ROUTER OVERRIDE] write and run code -> capability")
             return "capability"
 
         if not talking and _NAMED_FORMAT.search(message):

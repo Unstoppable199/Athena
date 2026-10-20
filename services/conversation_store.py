@@ -101,6 +101,7 @@ class Conversation:
     user_profile: dict = field(default_factory=dict)
     last_capabilities: list = field(default_factory=list)
     last_capability_steps: list = field(default_factory=list)
+    lookup_history: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -119,6 +120,7 @@ class Conversation:
             "user_profile": self.user_profile,
             "last_capabilities": self.last_capabilities,
             "last_capability_steps": self.last_capability_steps,
+            "lookup_history": self.lookup_history,
         }
 
     @classmethod
@@ -142,6 +144,7 @@ class Conversation:
             user_profile=dict(data.get("user_profile") or {}),
             last_capabilities=list(data.get("last_capabilities") or []),
             last_capability_steps=list(data.get("last_capability_steps") or []),
+            lookup_history=list(data.get("lookup_history") or []),
         )
 
 
