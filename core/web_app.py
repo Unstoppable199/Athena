@@ -475,6 +475,29 @@ def set_focus(request: FocusRequest):
     return {"ok": True, "focus": agent.focus}
 
 
+def conversation_markdown(state) -> tuple:
+    """(file name, Markdown) for a conversation, as it was said."""
+
+    title = (getattr(state, "title", None) or "Athena conversation").strip()
+    lines = [f"# {title}", "", f"_Exported from Athena, {time.strftime('%d %B %Y, %H:%M')}_", ""]
+    for message in getattr(state, "messages", None) or []:
+        role = message.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        lines += [f"**{'You' if role == 'user' else 'Athena'}:**", "", str(message.get("content") or ""), ""]
+    name = re.sub(r"\s+", "-", re.sub(r"[^\w\- ]+", "", title).strip())[:60] or "athena-conversation"
+    return f"{name}.md", "\n".join(lines).rstrip() + "\n"
+
+
+@app.get("/conversation/export")
+def export_conversation():
+    """The open conversation as a Markdown file to save."""
+
+    name, text = conversation_markdown(agent.state)
+    return PlainTextResponse(text, media_type="text/markdown; charset=utf-8",
+                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 @app.get("/search-folders")
 def search_folders():
     """The folders Files and Find search: the usual ones, and the pick."""
@@ -483,6 +506,56 @@ def search_folders():
         "defaults": [{"label": Path(p).name, "path": str(p)} for p in _file_finder.default_roots()],
         "selected": list(getattr(agent, "search_folders", None) or []),
     }
+
+
+@app.get("/search-folders/suggest")
+def suggest_search_folders(q: str = ""):
+    """Folders to offer while the user types in "+ Folder".
+
+    A typed path ("C:\\Users\\me\\Col") completes from its parent;
+    anything else matches the names of folders up to two levels inside
+    the usual ones. Hidden, tool and key-holding folders are never
+    offered.
+    """
+
+    text = (q or "").strip().strip('"')
+    skip = {d.lower() for d in _FilesystemService.SKIP_DIRS} | _FILESYSTEM_SENSITIVE_DIRS
+
+    def usable(folder: Path) -> bool:
+        name = folder.name.lower()
+        return folder.is_dir() and not name.startswith(".") and name not in skip
+
+    found = []
+    try:
+        if text and (":" in text or text.startswith(("/", "\\", "~"))):
+            typed = Path(text).expanduser()
+            parent, stem = (typed, "") if text.endswith(("\\", "/")) else (typed.parent, typed.name.lower())
+            if parent.is_dir() and not str(parent).startswith("\\\\"):
+                for child in sorted(parent.iterdir(), key=lambda p: p.name.lower()):
+                    if child.name.lower().startswith(stem) and usable(child):
+                        found.append(str(child))
+                    if len(found) >= 12:
+                        break
+        else:
+            needle = text.lower()
+            for root in _file_finder.default_roots():
+                levels = [[root]]
+                for _ in range(2):
+                    nxt = []
+                    for folder in levels[-1]:
+                        try:
+                            nxt += [c for c in folder.iterdir() if usable(c)]
+                        except OSError:
+                            pass
+                    levels.append(nxt)
+                for folder in levels[1] + levels[2]:
+                    if not needle or needle in folder.name.lower():
+                        found.append(str(folder))
+            found = sorted(found, key=lambda p: (len(Path(p).parts), p.lower()))[:12]
+    except OSError:
+        pass
+
+    return {"folders": found}
 
 
 class SearchFoldersRequest(BaseModel):

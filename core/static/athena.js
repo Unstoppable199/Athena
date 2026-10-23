@@ -434,12 +434,83 @@
       });
     }
 
-    chip("+ Folder", "Add another folder to search", false, () => {
-      const path = window.prompt("Folder to search, for example C:\\Users\\you\\College");
-      if (path && path.trim()) applyFolders(chosenFolders.concat([path.trim()])).then(renderFocuses);
-    });
+    chip("+ Folder", "Add another folder to search", false, () => openFolderPicker(row));
 
     return row;
+  }
+
+  /* "+ Folder": a box that suggests folders as you type - a folder's
+     name ("college"), or a path to complete ("C:\Users\me\Co"). Enter
+     or a click adds it. */
+  function openFolderPicker(row) {
+    if (row.querySelector(".folder-picker")) return;
+
+    const picker = document.createElement("div");
+    picker.className = "folder-picker";
+    const box = document.createElement("input");
+    box.type = "text";
+    box.placeholder = "Folder name or path";
+    box.setAttribute("aria-label", "Folder to add");
+    const list = document.createElement("div");
+    list.className = "folder-suggestions";
+    list.setAttribute("role", "listbox");
+    picker.append(box, list);
+    row.appendChild(picker);
+
+    let timer = null;
+    let shown = [];
+    let active = -1;
+
+    const add = (path) => {
+      if (path && path.trim()) applyFolders(chosenFolders.concat([path.trim()])).then(renderFocuses);
+    };
+
+    const render = () => {
+      list.innerHTML = "";
+      shown.forEach((path, i) => {
+        const option = document.createElement("button");
+        option.type = "button";
+        option.textContent = path;
+        option.setAttribute("role", "option");
+        option.setAttribute("aria-selected", String(i === active));
+        option.addEventListener("mousedown", (e) => { e.preventDefault(); add(path); });
+        list.appendChild(option);
+      });
+    };
+
+    const suggest = async () => {
+      try {
+        const res = await fetch("/search-folders/suggest?q=" + encodeURIComponent(box.value));
+        shown = (await res.json()).folders || [];
+      } catch (err) {
+        shown = [];
+      }
+      active = -1;
+      render();
+    };
+
+    box.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(suggest, 150);
+    });
+    box.addEventListener("click", (e) => e.stopPropagation());
+    box.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!shown.length) return;
+        active = (active + (e.key === "ArrowDown" ? 1 : -1) + shown.length) % shown.length;
+        render();
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        add(active >= 0 ? shown[active] : box.value);
+      } else if (e.key === "Escape") {
+        picker.remove();
+      }
+    });
+
+    box.focus();
+    suggest();
   }
 
   async function applyFolders(folders, quiet) {
@@ -567,6 +638,50 @@
   });
 
   loadFocuses();
+
+
+  /* Export: Markdown from the server, or the browser's print dialog,
+     which offers "Save as PDF". */
+  const exportToggle = document.getElementById("export-toggle");
+  const exportMenu = document.getElementById("export-menu");
+
+  function showExportMenu(open) {
+    exportMenu.hidden = !open;
+    exportToggle.setAttribute("aria-expanded", String(open));
+    if (open) exportMenu.querySelector("button").focus();
+  }
+
+  exportToggle.addEventListener("click", (e) => {
+    e.stopPropagation();
+    showExportMenu(exportMenu.hidden);
+  });
+
+  exportMenu.addEventListener("click", (e) => {
+    const choice = e.target.closest("[data-export]");
+    if (!choice) return;
+    showExportMenu(false);
+    if (choice.dataset.export === "md") {
+      const link = document.createElement("a");
+      link.href = "/conversation/export";
+      link.download = "";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } else {
+      window.print();
+    }
+  });
+
+  exportMenu.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      showExportMenu(false);
+      exportToggle.focus();
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    if (!exportMenu.hidden && !exportMenu.contains(e.target)) showExportMenu(false);
+  });
 
 
   /* ---------------------------------------------------------------
@@ -1630,6 +1745,25 @@
     }
 
     row.appendChild(bubble);
+
+    /* Copy an answer as plain text. */
+    if (who === "athena" && !opts.error && text) {
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.className = "copy-btn";
+      copy.textContent = "Copy";
+      copy.title = "Copy this answer";
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          copy.textContent = "Copied";
+        } catch (err) {
+          copy.textContent = "Couldn't copy";
+        }
+        setTimeout(() => (copy.textContent = "Copy"), 1500);
+      });
+      row.appendChild(copy);
+    }
 
     if (who === "athena" && Array.isArray(opts.sources) && opts.sources.length) {
       const sources = document.createElement("details");

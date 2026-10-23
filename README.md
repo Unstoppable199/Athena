@@ -170,6 +170,23 @@ model to be re-read from the SSD.
 
 ## Installation
 
+### One command
+
+Clone the repository, then from PowerShell in its folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+It checks Python and Ollama (offering to install Ollama with winget if it is
+missing), creates `.venv`, installs the packages, creates `.env`, pulls the
+models every mode uses and checks the GPU. Already-done steps are skipped, so
+it is safe to run again. Options: `-Minimal` pulls only Balanced's model,
+`-Ultra` adds Ultra's gatherer model and lists Ultra's manual downloads, and
+`-DryRun` shows what would be done without changing anything.
+
+### By hand
+
 Clone the repository, then from PowerShell:
 
 ```powershell

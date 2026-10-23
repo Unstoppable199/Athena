@@ -4644,6 +4644,30 @@ Return only the answer.""",
             else 0
         )
 
+        # "The total of all my fee receipts": one answer across several
+        # files. In the Files focus, Find's search collects every file
+        # that matches (small model, chosen folders), each is read as a
+        # step of its own, and the answer is composed and checked over
+        # all of them - so every figure still cites the file it came from.
+        if (
+            not forced_step
+            and getattr(self, "turn_focus", None) == "files"
+            and find_mode.asks_across_files(grounding_request)
+        ):
+            paths = find_mode.collect(self, grounding_request)
+            print(f"[FILES] across {len(paths)} file(s)")
+            for path in paths:
+                step = {"type": "filesystem.read", "args": {"path": path}}
+                PROGRESS.used(step["type"])
+                PROGRESS.set(f"Reading {Path(path).name}")
+                result = self.executor.execute({"steps": [step]})[0]
+                steps.append(step)
+                results.append(result)
+                executed.append({"step": step, "result": result})
+                seen.add((step["type"], json.dumps(step["args"], sort_keys=True, default=str)))
+            if paths:
+                remaining_steps = 0
+
         if getattr(self, "composer_model", None) is not None:
             # Ultra mode: the gatherer replaces the planner loop, building
             # on any step Step 0 already forced. Nothing gathered means

@@ -4895,6 +4895,24 @@ try:
           and _webapp.agent.search_folders == _ok_dirs["selected"], f"got: {_ok_dirs} {_bad_dirs}")
     _rc.post("/search-folders", json={"folders": []})
 
+    _webapp.agent.state.title = "Hostel / fees?"
+    _webapp.agent.state.messages = [{"role": "user", "content": "how much?"},
+                                    {"role": "assistant", "content": "45,000 rupees."},
+                                    {"role": "system", "content": "hidden"}]
+    _exp = _rc.get("/conversation/export")
+    check("a conversation exports as Markdown, with a safe file name and only what was said",
+          _exp.status_code == 200 and 'filename="Hostel-fees.md"' in _exp.headers.get("content-disposition", "")
+          and "**You:**\n\nhow much?" in _exp.text and "**Athena:**\n\n45,000 rupees." in _exp.text
+          and "hidden" not in _exp.text, f"got: {_exp.headers} {_exp.text!r}")
+
+    _here = Path(__file__).resolve().parent
+    _sug_path = _rc.get("/search-folders/suggest", params={"q": str(_here.parent) + "\co"}).json()["folders"]
+    _sug_slash = _rc.get("/search-folders/suggest", params={"q": str(_here.parent) + "\\"}).json()["folders"]
+    check("+ Folder completes a typed path, and never offers hidden or tool folders",
+          any(Path(f).name == "core" for f in _sug_path)
+          and not any(Path(f).name.startswith(".") or Path(f).name in ("__pycache__", ".git") for f in _sug_slash)
+          and any(Path(f).name == "tests" for f in _sug_slash), f"got: {_sug_path} {_sug_slash}")
+
     _opened = []
     _real_open = _webapp._open_on_desktop
     _webapp._open_on_desktop = lambda path, folder: _opened.append((path, folder))
@@ -6809,6 +6827,32 @@ _order_files = [
 _named_order = [e["name"] for s, e in _fm._candidates(_order_search, _order_files) if s == "name"]
 check("the user's own words outrank the model's alternatives, and a folder name alone is not a name match",
       _named_order == ["HostelFees2026.pdf", "invoice.pdf"], f"got: {_named_order}")
+# One question across several files (Files focus)
+check("a question about a set of files is recognised, a single file is not",
+      _fm.asks_across_files("what's the total of all my fee receipts")
+      and _fm.asks_across_files("compare the two reports")
+      and not _fm.asks_across_files("summarise my resume"))
+(_froot / "notes" / "Fee_receipt_2.txt").write_text("Exam fee receipt. Amount paid: 2,000.", encoding="utf-8")
+_real = (_fm.finder, _fm.search_terms, _fm.check, _fm.read_image)
+_fm.finder = lambda *roots: _finder
+_fm.search_terms = lambda request: (["fee", "receipt"], "document")
+_fm.check = _fake_check
+_fm.read_image = lambda path: ""
+try:
+    _finder.files(refresh=True)
+    _across_exec = FakeExecutor({"success": True, "data": "Amount paid: 45,000."})
+    _across = build_agent(FakePlanner([]), _across_exec,
+                          FakeModel({"evidence": ["S1"], "answer": "The receipts add up to 47,000."}))
+    _across.router = _NoRouter()
+    _across.turn_focus = "files"
+    _across._respond("what's the total of all my fee receipts")
+    _read_paths = sorted(Path(s["args"]["path"]).name for s in _across_exec.calls)
+    check("files reads every matching file for one answer across them",
+          _read_paths == ["Fee_receipt_2.txt", "Scan_0412.txt"], f"got: {_read_paths}")
+finally:
+    _fm.finder, _fm.search_terms, _fm.check, _fm.read_image = _real
+    (_froot / "notes" / "Fee_receipt_2.txt").unlink()
+
 # Confining Files and Find to chosen folders
 from services.filesystem import FilesystemService as _FSS
 from core.execution_manager import ExecutionManager as _EM
@@ -6841,6 +6885,11 @@ _scoped_finder = _ffm.FileFinder(roots=[_inner], cache_path=_fcache)
 check("find lists only the chosen folders",
       {Path(f["path"]).name for f in _scoped_finder.files(refresh=True)} == {"shopping.txt", "Scan_0412.txt"})
 
+check("answers can be copied, and conversations exported as Markdown or PDF",
+      "copy-btn" in _js and "/conversation/export" in _js and "window.print()" in _js
+      and 'id="export-toggle"' in _page and "@media print" in _page)
+check("+ Folder suggests folders as you type",
+      "/search-folders/suggest?q=" in _js and "folder-picker" in _page)
 check("find's card can open the file or its folder",
       '"/find/open"' in _js and "Show in folder" in _js)
 check("the focus menu offers folders to search under Files and Find",

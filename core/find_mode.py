@@ -19,6 +19,7 @@ where it stopped, and nothing read is read twice.
 """
 
 import json
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -373,6 +374,57 @@ def answer(agent, message: str) -> str:
     _agent.PROGRESS.used("find")
     search["offered"] = None
     return _search_turn(agent, message)
+
+
+# ----------------------------------------------------------------
+# Several files at once, for the Files focus
+# ----------------------------------------------------------------
+
+_ACROSS = re.compile(
+    r"\b(all|every|each|across|both|total|sum|add up|altogether|combined|compare)\b.{0,40}"
+    r"\b(files?|documents?|receipts?|invoices?|bills?|statements?|reports?|notes|pdfs?|sheets?|slips?)\b"
+    r"|\b(files?|documents?|receipts?|invoices?|bills?|statements?|pdfs?)\b.{0,30}\b(all|each|every|together|combined)\b",
+    re.IGNORECASE,
+)
+
+COLLECT_LIMIT = 8
+COLLECT_SECONDS = 120
+
+
+def asks_across_files(message: str) -> bool:
+    """Whether a request is about a set of files rather than one."""
+
+    return bool(_ACROSS.search(message or ""))
+
+
+def collect(agent, request: str, limit: int = COLLECT_LIMIT) -> list:
+    """Paths of up to `limit` files that match the request.
+
+    The same search as Find - names, then document text, then images,
+    each match checked by the small model - but gathering every match
+    instead of asking about each one. Bounded in time so a question
+    about "all my receipts" cannot read the whole disk.
+    """
+
+    _agent.PROGRESS.set("Working out what to look for", "plan")
+    terms, likely = search_terms(request)
+    search = {"request": request, "terms": terms, "likely": likely,
+              "roots": list(getattr(agent, "search_folders", None) or []),
+              "checked": [], "counts": {}, "offered": None, "exhausted": False}
+
+    found = []
+    started = time.time()
+    while len(found) < limit and not search["exhausted"] and time.time() - started < COLLECT_SECONDS:
+        entry, _ = next_match(search)
+        if entry is None:
+            if not search["exhausted"]:
+                continue
+            break
+        if entry["kind"] != "other":
+            found.append(entry["path"])
+
+    print(f"[FILES] collected {len(found)} matching file(s) for {request!r}")
+    return found
 
 
 def handles(agent, message: str, focus: str) -> bool:

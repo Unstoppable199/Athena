@@ -1355,6 +1355,50 @@
   .mode-length span { margin-right: 4px; }
   .folder-row { flex-wrap: wrap; }
 
+  /* Export menu, under its header button. */
+  .export-picker { position: relative; }
+  #export-menu {
+    position: absolute; right: 0; top: calc(100% + 8px); z-index: 40;
+    display: grid; min-width: 220px; padding: 6px;
+    background: var(--panel-raised); border: 1px solid var(--border); border-radius: 12px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5);
+  }
+  #export-menu[hidden] { display: none; }
+  #export-menu button {
+    text-align: left; padding: 10px 14px; border: none; border-radius: 8px; background: none;
+    color: var(--text); font: 17px var(--font-body); cursor: pointer;
+  }
+  #export-menu button:hover, #export-menu button:focus-visible { background: var(--accent-soft); outline: none; }
+
+  /* Copy, under each of Athena's answers. */
+  .copy-btn {
+    align-self: flex-start; margin-top: 6px; padding: 4px 12px;
+    border: 1px solid var(--border); border-radius: 999px; background: none;
+    color: var(--muted); font: 13px var(--font-mono); cursor: pointer;
+  }
+  .copy-btn:hover { color: var(--text); border-color: var(--accent); }
+
+  /* "PDF (print)": only the conversation, in black on white. */
+  @media print {
+    header, footer, #flow-rail, #rail, #history-panel, #limits-panel,
+    .copy-btn, .find-actions, #export-menu { display: none !important; }
+    body, .bubble { background: #fff !important; color: #000 !important; }
+    .bubble { border: 1px solid #ccc !important; box-shadow: none !important; }
+    #messages { overflow: visible !important; height: auto !important; }
+  }
+  .folder-picker { flex-basis: 100%; display: grid; gap: 6px; margin-top: 4px; }
+  .folder-picker input {
+    width: 100%; padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--panel); color: var(--text); font: inherit;
+  }
+  .folder-picker input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .folder-suggestions { display: grid; max-height: 220px; overflow-y: auto; }
+  .folder-suggestions button {
+    text-align: left; border: none; border-radius: 8px; padding: 6px 10px; background: none;
+    color: var(--text); font: 14px/1.4 var(--font-mono); cursor: pointer; overflow-wrap: anywhere;
+  }
+  .folder-suggestions button:hover, .folder-suggestions button[aria-selected="true"] { background: var(--accent-soft); }
+
   .mode-length button {
     padding: 6px 14px;
     border: 1px solid var(--border);
@@ -1891,6 +1935,23 @@
       </svg>
       <span>Limits</span>
     </button>
+
+    <!-- Export: the conversation as a Markdown file, or as a PDF
+         through the browser's own print dialog. -->
+    <div class="export-picker">
+      <button class="text-btn" id="export-toggle" type="button"
+              aria-haspopup="menu" aria-expanded="false" title="Save this conversation">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 4v11M7 10l5 5 5-5M5 19h14" fill="none" stroke="currentColor"
+                stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>Export</span>
+      </button>
+      <div id="export-menu" role="menu" hidden>
+        <button type="button" role="menuitem" data-export="md">Markdown (.md)</button>
+        <button type="button" role="menuitem" data-export="pdf">PDF (print)</button>
+      </div>
+    </div>
 
     <button class="icon-btn" id="sound-toggle" type="button"
             aria-label="Toggle the completion sound"
