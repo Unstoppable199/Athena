@@ -3359,6 +3359,10 @@ class Agent:
         self.turn_focus = _focus.DEFAULT_FOCUS
         # The card for the last Find reply, if any, for the interface.
         self.last_find_card = None
+        # Folders the Files and Find focuses search, picked by the user.
+        # Empty means the usual ones (Documents, Desktop, Downloads,
+        # Pictures, OneDrive).
+        self.search_folders = []
 
         self.store = store or ConversationStore()
 
@@ -4020,6 +4024,14 @@ ANSWER
         command_focus, message = _focus.parse_command(message)
         self.turn_focus = command_focus or _focus.resolve(getattr(self, "focus", None))
         self.last_find_card = None
+
+        # The chosen folders confine searches in Files and Find only;
+        # every other turn searches as before.
+        filesystem = getattr(getattr(self, "executor", None), "filesystem", None)
+        if filesystem is not None:
+            folders = list(getattr(self, "search_folders", None) or [])
+            filesystem.search_roots = folders if folders and self.turn_focus in ("files", "find") else None
+
         if command_focus:
             print(f"[FOCUS] /{_focus.FOCUSES[command_focus]['command']} -> {command_focus} for this message")
 

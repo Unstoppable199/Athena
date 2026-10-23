@@ -31,6 +31,9 @@ from config import (
 from core import __version__
 from core import focus as _focus
 from services import file_finder as _file_finder
+from services.filesystem import FilesystemService as _FilesystemService
+
+_FILESYSTEM_SENSITIVE_DIRS = {d.lower() for d in _FilesystemService.SENSITIVE_DIRS}
 from core.agent import (
     Agent, PROGRESS, RESPONSE_MODEL, MODES, RETIRED_MODES, Stopped,
     resolve_mode,
@@ -469,6 +472,54 @@ def set_focus(request: FocusRequest):
 
     agent.focus = request.focus
     return {"ok": True, "focus": agent.focus}
+
+
+@app.get("/search-folders")
+def search_folders():
+    """The folders Files and Find search: the usual ones, and the pick."""
+
+    return {
+        "defaults": [{"label": Path(p).name, "path": str(p)} for p in _file_finder.default_roots()],
+        "selected": list(getattr(agent, "search_folders", None) or []),
+    }
+
+
+class SearchFoldersRequest(BaseModel):
+    folders: list[str]
+
+
+@app.post("/search-folders")
+def set_search_folders(request: SearchFoldersRequest):
+    """Confine Files and Find to these folders; an empty list means the
+    usual ones. Each must be a folder on this computer, and not one
+    that holds keys or tokens."""
+
+    if PROGRESS.busy:
+        return {"ok": False, "error": "Wait for the current reply to finish.",
+                "selected": list(getattr(agent, "search_folders", None) or [])}
+
+    chosen, refused = [], []
+    for raw in request.folders:
+        text = (raw or "").strip().strip('"')
+        try:
+            folder = Path(text).expanduser().resolve(strict=True) if text else None
+        except (OSError, RuntimeError):
+            folder = None
+        if (
+            folder is None or not folder.is_dir()
+            or text.startswith("\\\\") or text.startswith("//")
+            or any(part.lower() in _FILESYSTEM_SENSITIVE_DIRS for part in folder.parts)
+        ):
+            refused.append(text)
+        elif str(folder) not in chosen:
+            chosen.append(str(folder))
+
+    if refused:
+        return {"ok": False, "error": "Not a folder on this computer: " + ", ".join(refused),
+                "selected": list(getattr(agent, "search_folders", None) or [])}
+
+    agent.search_folders = chosen
+    return {"ok": True, "selected": chosen}
 
 
 @app.get("/find/preview")

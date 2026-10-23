@@ -4884,6 +4884,16 @@ try:
           and _listed["detailed"] is True
           and all("lengths" in m for m in _listed["modes"]), f"got: {_len}")
     _rc.post("/answer-length", json={"detailed": False})
+
+    _webapp.agent.search_folders = []
+    _ok_dirs = _rc.post("/search-folders", json={"folders": [str(Path(__file__).parent)]}).json()
+    _bad_dirs = _rc.post("/search-folders", json={"folders": ["C:/no/such/folder"]}).json()
+    _key_dirs = _rc.post("/search-folders", json={"folders": [str(Path.home() / ".ssh")]}).json()
+    check("folders to search must exist on this computer and not hold keys",
+          _ok_dirs["ok"] and _ok_dirs["selected"] == [str(Path(__file__).parent.resolve())]
+          and not _bad_dirs["ok"] and not _key_dirs["ok"]
+          and _webapp.agent.search_folders == _ok_dirs["selected"], f"got: {_ok_dirs} {_bad_dirs}")
+    _rc.post("/search-folders", json={"folders": []})
 finally:
     _webapp.agent = _real_agent
     _shutil.rmtree(_rename_dir, ignore_errors=True)
@@ -6726,7 +6736,7 @@ def _fake_check(request, entry, text, terms):
 
 
 _real = (_fm.finder, _fm.search_terms, _fm.check, _fm.read_image)
-_fm.finder = lambda: _finder
+_fm.finder = lambda *roots: _finder
 _fm.search_terms = lambda request: (["fee", "fees", "tuition", "receipt"], "either")
 _fm.check = _fake_check
 _images_read = []
@@ -6781,6 +6791,41 @@ _order_files = [
 _named_order = [e["name"] for s, e in _fm._candidates(_order_search, _order_files) if s == "name"]
 check("the user's own words outrank the model's alternatives, and a folder name alone is not a name match",
       _named_order == ["HostelFees2026.pdf", "invoice.pdf"], f"got: {_named_order}")
+# Confining Files and Find to chosen folders
+from services.filesystem import FilesystemService as _FSS
+from core.execution_manager import ExecutionManager as _EM
+_inner = _froot / "notes"
+_scoped = _FSS()
+_scoped.search_roots = [str(_inner)]
+_found = _scoped.search("shopping", read_match=False)
+_scoped.search_roots = [str(_froot / "node_modules")]
+_missed = _scoped.search("shopping", read_match=False)
+check("a name search stays inside the chosen folders",
+      _found.get("success") and _found["data"].endswith("shopping.txt") and not _missed.get("success"),
+      f"got: {_found} {_missed}")
+_sem = {"success": True, "matches": [{"path": str(_inner / "Scan_0412.txt")}, {"path": "C:/elsewhere/x.pdf"}]}
+check("a content search drops documents outside the chosen folders",
+      [m["path"] for m in _EM._within(_sem, [str(_inner)])["matches"]] == [str(_inner / "Scan_0412.txt")]
+      and _EM._within(_sem, None) is _sem)
+
+_scope_agent = build_agent(FakePlanner([]), FakeExecutor({"success": True}), FakeModel({}))
+_scope_agent.executor.filesystem = _FSS()
+_scope_agent.search_folders = [str(_inner)]
+_scope_agent.focus = "general"
+_scope_agent._respond = lambda message, image_path=None: "ok"
+_scope_agent.respond("/files what's in my notes")
+_in_files = _scope_agent.executor.filesystem.search_roots
+_scope_agent.respond("what's the weather")
+check("chosen folders apply in Files and Find only",
+      _in_files == [str(_inner)] and _scope_agent.executor.filesystem.search_roots is None)
+
+_scoped_finder = _ffm.FileFinder(roots=[_inner], cache_path=_fcache)
+check("find lists only the chosen folders",
+      {Path(f["path"]).name for f in _scoped_finder.files(refresh=True)} == {"shopping.txt", "Scan_0412.txt"})
+
+check("the focus menu offers folders to search under Files and Find",
+      '"/search-folders"' in _js and "folderRow(item)" in _js and "athena-folders" in _js)
+
 check("find always uses the small model",
       _fm.small_model().model_name == __import__("config").FIND_MODEL)
 

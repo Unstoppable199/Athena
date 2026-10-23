@@ -235,6 +235,10 @@ class FilesystemService:
     def _normalize(self, text: str) -> str:
         return re.sub(r"[\s_-]+", "", text.lower())
 
+    # Folders a name search is confined to, when the user picked some
+    # (the Files and Find focuses). None means the whole home folder.
+    search_roots = None
+
     def search(self, name: str, max_results: int = 10, read_match: bool = True):
 
         try:
@@ -247,14 +251,14 @@ class FilesystemService:
                 }
 
             query = self._normalize(name)
-            home = Path.home()
+            roots = [Path(r) for r in self.search_roots] if self.search_roots else [Path.home()]
 
             matches = []
             deadline = time.monotonic() + self.SEARCH_SECONDS
             walked = 0
             timed_out = False
 
-            for root, dirs, files in os.walk(home):
+            for root, dirs, files in (step for top in roots for step in os.walk(top)):
 
                 walked += 1
                 if walked > self.SEARCH_MAX_DIRS or time.monotonic() > deadline:

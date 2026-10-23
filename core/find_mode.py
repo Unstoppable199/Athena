@@ -41,14 +41,19 @@ NO = {"no", "n", "nope", "nah", "not that", "not this", "not that one", "not thi
       "wrong", "keep looking", "keep going", "continue", "next", "another", "try again"}
 STOP = {"stop", "cancel", "never mind", "nevermind", "forget it", "quit", "exit", "stop searching"}
 
-# Shared across turns: the file list and the read cache.
+# Shared across turns: the file list and the read cache, for the
+# folders being searched. Picking other folders starts a new list; the
+# read cache on disk is shared, so nothing is read twice either way.
 _FINDER = None
+_ROOTS = None
 
 
-def finder():
-    global _FINDER
-    if _FINDER is None:
-        _FINDER = _ff.FileFinder()
+def finder(roots=None):
+    global _FINDER, _ROOTS
+    wanted = tuple(roots or ())
+    if _FINDER is None or wanted != _ROOTS:
+        _FINDER = _ff.FileFinder(roots=list(wanted) or None)
+        _ROOTS = wanted
     return _FINDER
 
 
@@ -205,9 +210,9 @@ def _candidates(search: dict, files: list):
 
 def _contents(entry: dict) -> str:
     if entry["kind"] == "image":
-        return finder().image_text(entry, read_image)
+        return finder(_ROOTS).image_text(entry, read_image)
     if entry["kind"] == "document":
-        return finder().document_text(entry)
+        return finder(_ROOTS).document_text(entry)
     return ""
 
 
@@ -220,7 +225,7 @@ def next_match(search: dict):
 
     started = time.time()
     checks = 0
-    files = finder().files()
+    files = finder(search.get("roots")).files()
     terms = search["terms"]
 
     try:
@@ -255,7 +260,7 @@ def next_match(search: dict):
         return None, None
 
     finally:
-        finder().save()
+        finder(search.get("roots")).save()
 
 
 # ----------------------------------------------------------------
@@ -296,6 +301,13 @@ def _reply(agent, message: str, text: str, card: dict = None) -> str:
     return text
 
 
+def _where(search: dict) -> str:
+    roots = search.get("roots") or []
+    if not roots:
+        return "Documents, Desktop, Downloads, Pictures and OneDrive"
+    return ", ".join(roots)
+
+
 def _search_turn(agent, message: str) -> str:
     search = agent.state.find
     entry, reason = next_match(search)
@@ -311,8 +323,8 @@ def _search_turn(agent, message: str) -> str:
     if search.get("exhausted"):
         agent.state.find = None
         return _reply(agent, message,
-                      "I've looked through everything in Documents, Desktop, Downloads, "
-                      "Pictures and OneDrive and found nothing else that matches. Try "
+                      f"I've looked through everything in {_where(search)} and found "
+                      "nothing else that matches. Try "
                       "describing the file differently, for example what it says or "
                       "roughly when you got it.", {"type": "done"})
 
@@ -333,6 +345,7 @@ def start(agent, message: str) -> str:
     print(f"[FIND] {request!r} -> {terms} (likely {likely})")
 
     agent.state.find = {"request": request, "terms": terms, "likely": likely,
+                        "roots": list(getattr(agent, "search_folders", None) or []),
                         "checked": [], "counts": {}, "offered": None, "exhausted": False}
     return _search_turn(agent, message)
 

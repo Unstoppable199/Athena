@@ -321,6 +321,11 @@
   let focuses = [];
   let currentFocus = localStorage.getItem("athena-focus") || "general";
 
+  /* Folders Files and Find search. Empty means the usual ones. */
+  let folderDefaults = [];
+  let chosenFolders = [];
+  try { chosenFolders = JSON.parse(localStorage.getItem("athena-folders") || "[]"); } catch (err) { chosenFolders = []; }
+
   async function loadFocuses() {
     try {
       const res = await fetch("/focuses");
@@ -333,6 +338,16 @@
       } else {
         currentFocus = data.current;
       }
+
+      try {
+        const folders = await (await fetch("/search-folders")).json();
+        folderDefaults = folders.defaults || [];
+        const server = folders.selected || [];
+        if (JSON.stringify(server) !== JSON.stringify(chosenFolders)) {
+          await applyFolders(chosenFolders, true);
+        }
+      } catch (err) { /* the folder row just isn't shown */ }
+
       renderFocuses();
     } catch (err) {
       focusButton.parentElement.style.display = "none";
@@ -377,6 +392,69 @@
         if (item.name !== currentFocus) applyFocus(item.name).then(renderFocuses);
       });
       focusMenu.appendChild(option);
+      if (item.name === "files" || item.name === "find") focusMenu.appendChild(folderRow(item));
+    }
+  }
+
+  /* "Search in": the usual folders and any added, as on/off buttons.
+     None on means all the usual ones. Shown under Files and under Find;
+     it is one setting for both. */
+  function folderRow(item) {
+    const row = document.createElement("div");
+    row.className = "mode-length folder-row";
+    row.setAttribute("role", "group");
+    row.setAttribute("aria-label", item.label + ": folders to search");
+
+    const label = document.createElement("span");
+    label.textContent = "Search in";
+    row.appendChild(label);
+
+    const chip = (text, title, pressed, onClick) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = text;
+      b.title = title;
+      b.setAttribute("aria-pressed", String(pressed));
+      b.addEventListener("click", (e) => { e.stopPropagation(); onClick(); });
+      row.appendChild(b);
+    };
+
+    chip("All", "Documents, Desktop, Downloads, Pictures and OneDrive", !chosenFolders.length,
+         () => applyFolders([]).then(renderFocuses));
+
+    const known = folderDefaults.map((f) => f.path);
+    const shown = folderDefaults.concat(
+      chosenFolders.filter((p) => !known.includes(p)).map((p) => ({ label: p.split(/[\\/]/).pop() || p, path: p })));
+
+    for (const folder of shown) {
+      const on = chosenFolders.includes(folder.path);
+      chip(folder.label, folder.path, on, () => {
+        const next = on ? chosenFolders.filter((p) => p !== folder.path) : chosenFolders.concat([folder.path]);
+        applyFolders(next).then(renderFocuses);
+      });
+    }
+
+    chip("+ Folder", "Add another folder to search", false, () => {
+      const path = window.prompt("Folder to search, for example C:\\Users\\you\\College");
+      if (path && path.trim()) applyFolders(chosenFolders.concat([path.trim()])).then(renderFocuses);
+    });
+
+    return row;
+  }
+
+  async function applyFolders(folders, quiet) {
+    try {
+      const res = await fetch("/search-folders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folders }),
+      });
+      const data = await res.json();
+      chosenFolders = data.selected || [];
+      localStorage.setItem("athena-folders", JSON.stringify(chosenFolders));
+      if (!data.ok && !quiet) alert(data.error || "Couldn't change the folders.");
+    } catch (err) {
+      if (!quiet) alert("Couldn't reach Athena to change the folders.");
     }
   }
 
