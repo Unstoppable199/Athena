@@ -19,7 +19,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi.staticfiles import StaticFiles
 from fastapi import BackgroundTasks, FastAPI
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 
@@ -29,6 +29,8 @@ from config import (
     ATHENA_HOST, ATHENA_PORT, ULTRA_MODEL_LABEL, ULTRA_MODEL_PATH, ULTRA_SERVER_EXE,
 )
 from core import __version__
+from core import focus as _focus
+from services import file_finder as _file_finder
 from core.agent import (
     Agent, PROGRESS, RESPONSE_MODEL, MODES, RETIRED_MODES, Stopped,
     resolve_mode,
@@ -141,6 +143,10 @@ class ChatResponse(BaseModel):
     # as stopped rather than as an answer that happens to read oddly.
     stopped: bool = False
     sources: list[dict] = Field(default_factory=list)
+    # A Find reply's card: the file offered and why ("offer"), a search
+    # still going ("progress"), or a finished one ("done"). None for
+    # every other reply.
+    find: dict | None = None
 
 
 class ModeRequest(BaseModel):
@@ -430,6 +436,59 @@ def modes():
             for name, config in MODES.items()
         ],
     }
+
+
+@app.get("/focuses")
+def focuses():
+    """The focuses (core/focus.py), and which one is picked."""
+
+    return {
+        "current": _focus.resolve(getattr(agent, "focus", None)),
+        "focuses": [
+            {"name": name, "label": f["label"], "blurb": f["blurb"], "command": f["command"]}
+            for name, f in _focus.FOCUSES.items()
+        ],
+    }
+
+
+class FocusRequest(BaseModel):
+    focus: str
+
+
+@app.post("/focus")
+def set_focus(request: FocusRequest):
+    """Pick the focus for the following messages."""
+
+    if request.focus not in _focus.FOCUSES:
+        return {"ok": False, "error": f"Unknown focus: {request.focus}",
+                "focus": _focus.resolve(getattr(agent, "focus", None))}
+
+    if PROGRESS.busy:
+        return {"ok": False, "error": "Wait for the current reply to finish.",
+                "focus": _focus.resolve(getattr(agent, "focus", None))}
+
+    agent.focus = request.focus
+    return {"ok": True, "focus": agent.focus}
+
+
+@app.get("/find/preview")
+def find_preview(path: str):
+    """The image Find is offering, for its card.
+
+    Only the file currently offered is served, and only an image: this
+    must not become a way to read any file on the machine.
+    """
+
+    search = getattr(getattr(agent, "state", None), "find", None) or {}
+    offered = search.get("offered")
+
+    if not offered or path != offered or Path(offered).suffix.lower() not in _file_finder.IMAGES:
+        return PlainTextResponse("Not available.", status_code=404)
+
+    try:
+        return FileResponse(offered)
+    except Exception:
+        return PlainTextResponse("Not available.", status_code=404)
 
 
 class AnswerLengthRequest(BaseModel):
@@ -1164,6 +1223,7 @@ def _answer(
             sources=list(
                 getattr(getattr(agent, "state", None), "last_sources", []) or []
             ),
+            find=getattr(agent, "last_find_card", None),
         )
 
     except Stopped:

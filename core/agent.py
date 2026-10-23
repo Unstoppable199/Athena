@@ -67,6 +67,9 @@ from models.llamacpp_model import LlamaCppModel
 # Imported as a module: ultra_mode reads this module's helpers at call
 # time, so the two can import each other safely.
 from core import ultra_mode
+from core import focus as _focus
+# Same as ultra_mode: find_mode reads this module's PROGRESS at call time.
+from core import find_mode
 
 DEFAULT_BUDGET = 250
 DETAIL_BUDGET = 900
@@ -3349,6 +3352,14 @@ class Agent:
         # Kept across mode switches, like the conversation.
         self.detailed_answers = False
 
+        # What kind of task messages are (core/focus.py), picked by the
+        # user; a slash command overrides it for one message.
+        # turn_focus is the one in effect for the turn being answered.
+        self.focus = _focus.DEFAULT_FOCUS
+        self.turn_focus = _focus.DEFAULT_FOCUS
+        # The card for the last Find reply, if any, for the interface.
+        self.last_find_card = None
+
         self.store = store or ConversationStore()
 
         self._build_for_mode(self.mode)
@@ -3546,10 +3557,9 @@ Treat them as things the user already told you."""
         if getattr(self, "detailed_answers", False) and getattr(self, "detailed_style", None):
             style = self.detailed_style
 
-        if not style:
-            return system_prompt
+        focus_style = _focus.style_for(getattr(self, "turn_focus", None))
 
-        return system_prompt + style
+        return system_prompt + (style or "") + (focus_style or "")
 
     # ------------------------------------------------------------
     # Saving and remembering
@@ -4005,6 +4015,14 @@ ANSWER
         tool_offset = len(PROGRESS.tools)
         self.state = working
 
+        # "/web who won" uses the Web focus for this message only; the
+        # command itself is not part of the question.
+        command_focus, message = _focus.parse_command(message)
+        self.turn_focus = command_focus or _focus.resolve(getattr(self, "focus", None))
+        self.last_find_card = None
+        if command_focus:
+            print(f"[FOCUS] /{_focus.FOCUSES[command_focus]['command']} -> {command_focus} for this message")
+
         try:
             answer = self._respond(message, image_path=image_path)
 
@@ -4076,6 +4094,11 @@ ANSWER
                 self.state.messages.append({"role": "assistant", "content": failure})
 
                 return failure
+
+        # Find has its own conversation: a search, an offer, yes or no.
+        # It runs on the small model whatever the mode (core/find_mode.py).
+        if find_mode.handles(self, message, getattr(self, "turn_focus", None)):
+            return find_mode.respond(self, message)
 
         # Explicit user facts are cheap and safe to keep structurally.
         # This runs before answering so "call me RJ" is already true in
@@ -4285,7 +4308,21 @@ ANSWER
 
         must_calculate = False
 
+        focus_tools = _focus.tools_for(getattr(self, "turn_focus", None))
+
         if forced_step or pending_route:
+            route = "capability"
+
+        elif focus_tools is not None and not focus_tools:
+            # Writing: no lookups at all. Ultra still writes with its
+            # large model, by gathering nothing (see Step 2).
+            print("[FOCUS] writing -> no routing, no tools")
+            route = "capability" if getattr(self, "composer_model", None) is not None else "chat"
+
+        elif _focus.skips_router(getattr(self, "turn_focus", None)):
+            # The user said what kind of task this is; the planner (or
+            # Ultra's gatherer) is narrowed to that focus's tools.
+            print(f"[FOCUS] {getattr(self, "turn_focus", None)} -> routing skipped")
             route = "capability"
 
         elif getattr(self, "composer_model", None) is not None:
@@ -4615,6 +4652,7 @@ Return only the answer.""",
                 self.state, grounding_request, executed,
                 must_calculate=must_calculate,
                 **({"earlier": earlier} if earlier else {}),
+                **({"focus": getattr(self, "turn_focus", None)} if focus_tools else {}),
             )
 
             if decision.get("error"):

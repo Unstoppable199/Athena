@@ -25,6 +25,7 @@ import json
 import subprocess
 
 import core.agent as _agent
+from core import focus as _focus
 from config import ULTRA_GATHER_STEPS, ULTRA_MORE_ROUNDS, RESPONSE_MAX_TOKENS
 from core.capabilities import CAPABILITIES
 from core.chat_prompt import CHAT_SYSTEM_PROMPT
@@ -244,6 +245,17 @@ def gather(agent, request: str, steps: list, results: list,
     """
 
     tools = ultra_tools()
+
+    # A focus the user picked narrows the gatherer to its tools; Writing
+    # leaves none, so the writer answers on its own.
+    focus_tools = _focus.tools_for(getattr(agent, "turn_focus", None))
+    if focus_tools is not None:
+        names = {_tool_name(t) for t in focus_tools}
+        tools = [t for t in tools if t["function"]["name"] in names]
+        if not tools:
+            print("[ULTRA] focus has no tools here -> nothing to gather")
+            return 0
+
     model = agent.planner_model
 
     messages = [

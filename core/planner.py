@@ -10,6 +10,7 @@ from datetime import datetime
 
 from config import PLANNER_MAX_TOKENS
 from core.capabilities import CAPABILITIES
+from core import focus as _focus
 
 
 CAPABILITY_TYPES_TOOLS_ONLY = [
@@ -1961,6 +1962,7 @@ User Request does not change; change only what it asks to change.
         executed=None,
         must_calculate=False,
         earlier=None,
+        focus=None,
     ):
         if executed is None:
             executed = []
@@ -2057,6 +2059,12 @@ KNOWN FILE:
         for previous in (earlier or {}).get("steps") or []:
             if previous.get("type") in CAPABILITY_TYPES_TOOLS_ONLY:
                 allowed.add(previous["type"])
+        # A focus the user picked narrows this to its own tools, unless
+        # the request plainly belongs to another domain (core/focus.py).
+        if focus:
+            allowed, fell_back = _focus.narrow(allowed, focus, set(CAPABILITY_TYPES_TOOLS_ONLY))
+            if fell_back:
+                print(f"[FOCUS] request is outside {focus} -> answered as general")
         system_prompt = self._system_prompt_for(allowed)
         schema = self._schema_for(allowed)
 

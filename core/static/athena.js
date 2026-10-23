@@ -305,6 +305,193 @@
 
 
   /* ---------------------------------------------------------------
+     Focus: what the messages are about (core/focus.py).
+
+     Picked from the button left of the mode, it stays until changed,
+     like the mode. Typed as a slash command at the start of a message
+     ("/web who won"), it applies to that message only; typing "/"
+     offers the commands.
+     --------------------------------------------------------------- */
+
+  const focusButton = document.getElementById("focus-button");
+  const focusMenu = document.getElementById("focus-menu");
+  const focusCurrent = document.getElementById("focus-current");
+  const slashMenu = document.getElementById("slash-menu");
+
+  let focuses = [];
+  let currentFocus = localStorage.getItem("athena-focus") || "general";
+
+  async function loadFocuses() {
+    try {
+      const res = await fetch("/focuses");
+      const data = await res.json();
+      focuses = data.focuses || [];
+
+      /* Same rule as the mode: applied only if the server differs. */
+      if (currentFocus !== data.current && focuses.some((f) => f.name === currentFocus)) {
+        await applyFocus(currentFocus);
+      } else {
+        currentFocus = data.current;
+      }
+      renderFocuses();
+    } catch (err) {
+      focusButton.parentElement.style.display = "none";
+    }
+  }
+
+  function focusOption(item, selected) {
+    const option = document.createElement("button");
+    option.type = "button";
+    option.className = "mode-option";
+    option.setAttribute("role", "option");
+    option.setAttribute("aria-selected", String(selected));
+    option.dataset.focus = item.name;
+
+    const name = document.createElement("span");
+    name.className = "mode-name";
+    name.textContent = item.label;
+
+    const command = document.createElement("span");
+    command.className = "mode-model";
+    command.textContent = item.command ? "/" + item.command : "";
+
+    const blurb = document.createElement("span");
+    blurb.className = "mode-blurb";
+    blurb.textContent = item.blurb;
+
+    option.append(name, command, blurb);
+    return option;
+  }
+
+  function renderFocuses() {
+    const current = focuses.find((f) => f.name === currentFocus);
+    focusCurrent.textContent = current ? current.label : "General";
+    focusButton.classList.toggle("narrowed", currentFocus !== "general");
+
+    focusMenu.innerHTML = "";
+    for (const item of focuses) {
+      const option = focusOption(item, item.name === currentFocus);
+      option.addEventListener("click", () => {
+        showFocusMenu(false);
+        focusButton.focus();
+        if (item.name !== currentFocus) applyFocus(item.name).then(renderFocuses);
+      });
+      focusMenu.appendChild(option);
+    }
+  }
+
+  async function applyFocus(name) {
+    try {
+      const res = await fetch("/focus", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ focus: name }),
+      });
+      const data = await res.json();
+      currentFocus = data.focus || "general";
+      localStorage.setItem("athena-focus", currentFocus);
+      if (!data.ok) alert(data.error || "Couldn't change the focus.");
+    } catch (err) {
+      alert("Couldn't reach Athena to change the focus.");
+    }
+  }
+
+  function showFocusMenu(open) {
+    focusMenu.hidden = !open;
+    focusButton.setAttribute("aria-expanded", String(open));
+    if (open) {
+      showModeMenu(false);
+      const selected = focusMenu.querySelector('[aria-selected="true"]') || focusMenu.firstElementChild;
+      if (selected) selected.focus();
+    }
+  }
+
+  focusButton.addEventListener("click", () => showFocusMenu(focusMenu.hidden));
+
+  focusMenu.addEventListener("keydown", (e) => {
+    const options = Array.from(focusMenu.querySelectorAll(".mode-option"));
+    const index = options.indexOf(document.activeElement);
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const step = e.key === "ArrowDown" ? 1 : -1;
+      options[(index + step + options.length) % options.length].focus();
+    } else if (e.key === "Escape") {
+      e.stopPropagation();
+      showFocusMenu(false);
+      focusButton.focus();
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    if (!focusMenu.hidden && !focusMenu.contains(e.target) && !focusButton.contains(e.target)) {
+      showFocusMenu(false);
+    }
+    if (!slashMenu.hidden && !slashMenu.contains(e.target) && e.target !== input) {
+      showSlashMenu([]);
+    }
+  });
+
+  /* Slash commands: shown while the message is just "/" and letters. */
+  let slashChoices = [];
+  let slashIndex = 0;
+
+  function showSlashMenu(choices) {
+    slashChoices = choices;
+    slashIndex = 0;
+    slashMenu.innerHTML = "";
+    slashMenu.hidden = !choices.length;
+    choices.forEach((item, i) => {
+      const option = focusOption(item, i === slashIndex);
+      option.tabIndex = -1;
+      option.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        completeSlash(item);
+      });
+      slashMenu.appendChild(option);
+    });
+  }
+
+  function completeSlash(item) {
+    input.value = "/" + item.command + " ";
+    showSlashMenu([]);
+    input.focus();
+  }
+
+  function updateSlashMenu() {
+    const typed = input.value.match(/^\/([a-z]*)$/i);
+    if (!typed) {
+      if (!slashMenu.hidden) showSlashMenu([]);
+      return;
+    }
+    const prefix = typed[1].toLowerCase();
+    showSlashMenu(focuses.filter((f) => f.command && f.command.startsWith(prefix)));
+  }
+
+  input.addEventListener("input", updateSlashMenu);
+
+  /* Registered before the send handler below, so a highlighted command
+     is completed rather than sent. */
+  input.addEventListener("keydown", (e) => {
+    if (slashMenu.hidden || !slashChoices.length) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      slashIndex = (slashIndex + (e.key === "ArrowDown" ? 1 : -1) + slashChoices.length) % slashChoices.length;
+      slashMenu.querySelectorAll(".mode-option").forEach((o, i) =>
+        o.setAttribute("aria-selected", String(i === slashIndex)));
+    } else if (e.key === "Enter" || e.key === "Tab") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      completeSlash(slashChoices[slashIndex]);
+    } else if (e.key === "Escape") {
+      e.stopImmediatePropagation();
+      showSlashMenu([]);
+    }
+  });
+
+  loadFocuses();
+
+
+  /* ---------------------------------------------------------------
      Saved conversations.
 
      Conversations used to live only in memory, so closing Athena threw
@@ -1296,6 +1483,46 @@
     const textNode = document.createElement("div");
     textNode.textContent = text;
     bubble.appendChild(textNode);
+
+    /* Find asking "is this the one?": the image itself when it is one,
+       and the answers as buttons. A button just sends its words, so
+       typing "yes" or "no" works the same. */
+    if (opts.find && (opts.find.type === "offer" || opts.find.type === "progress")) {
+      const card = document.createElement("div");
+      card.className = "find-card";
+
+      if (opts.find.type === "offer" && opts.find.image) {
+        const img = document.createElement("img");
+        img.src = "/find/preview?path=" + encodeURIComponent(opts.find.path);
+        img.alt = opts.find.name || "";
+        img.onload = scrollToBottom;
+        card.appendChild(img);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "find-actions";
+      const choices = opts.find.type === "offer"
+        ? [["Yes, that's it", "yes", true], ["No, keep looking", "no", false], ["Stop", "stop", false]]
+        : [["Keep looking", "keep looking", true], ["Stop", "stop", false]];
+
+      for (const [label, words, primary] of choices) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        if (primary) button.className = "primary";
+        button.addEventListener("click", () => {
+          if (answering || switchingMode) return;
+          actions.querySelectorAll("button").forEach((b) => (b.disabled = true));
+          input.value = words;
+          send();
+        });
+        actions.appendChild(button);
+      }
+
+      card.appendChild(actions);
+      bubble.appendChild(card);
+    }
+
     row.appendChild(bubble);
 
     if (who === "athena" && Array.isArray(opts.sources) && opts.sources.length) {
@@ -1974,7 +2201,11 @@
     sendBtn.title = on ? "Stop" : "Send";
     sendBtn.setAttribute("aria-label", on ? "Stop" : "Send");
     modeButton.disabled = on || switchingMode;
-    if (on) showModeMenu(false);
+    focusButton.disabled = on;
+    if (on) {
+      showModeMenu(false);
+      showFocusMenu(false);
+    }
   }
 
   async function stop() {
@@ -2042,7 +2273,8 @@
       meta,
       stopped: data.stopped,
       error: data.error,
-      sources: data.sources || []
+      sources: data.sources || [],
+      find: data.find || null
     });
 
     /* No chime for stopped or failed work - the sound means "your answer is

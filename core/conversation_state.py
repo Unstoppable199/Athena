@@ -71,6 +71,12 @@ class ConversationState:
     # ten turns later needs the 250 USD -> INR arguments from here.
     lookup_history: list = field(default_factory=list)
 
+    # A file search in progress (core/find_mode.py): what was asked, the
+    # search words, what has been checked and what was last offered.
+    # Not saved with the conversation - a search is picked up within a
+    # session, not after a restart.
+    find: dict = None
+
     # Sources used by the most recently completed answer. This is
     # response metadata, not conversation memory, so it is deliberately
     # rebuilt each turn and is not sent back to the model.

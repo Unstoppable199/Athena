@@ -345,8 +345,9 @@ class FakePlanner:
     def __init__(self, steps):
         self.steps = list(steps)
 
-    def plan_step(self, state, message, executed=None, must_calculate=False):
+    def plan_step(self, state, message, executed=None, must_calculate=False, **context):
         self.must_calculate = must_calculate
+        self.context = context
         if self.steps:
             return {"done": False, "step": self.steps.pop(0)}
         return {"done": True}
@@ -1260,7 +1261,8 @@ check("only max shows its working",
 
 # Ultra's writer costs about three seconds a token: short answers by
 # default, the long version only when the user picks it.
-from core.agent import Agent as _StyledAgent, ULTRA_SHORT_STYLE, ULTRA_DETAILED_STYLE
+from core.agent import ULTRA_SHORT_STYLE, ULTRA_DETAILED_STYLE
+_StyledAgent = Agent  # the real class, imported before BoomAgent replaced it
 from types import SimpleNamespace as _NS
 _ultra_like = _NS(response_style=ULTRA_SHORT_STYLE, detailed_style=ULTRA_DETAILED_STYLE,
                   detailed_answers=False)
@@ -6616,6 +6618,171 @@ check("a labelled winner row supports who won that Grand Prix, and only him",
       and not _outcome_ok("Lando Norris won the 2026 Singapore Grand Prix.", _row))
 check("with no dated result page, the evidence is left as it was",
       _latest_event_pages(_f1_pages[1:2], today=_date(2026, 10, 20)) == _f1_pages[1:2])
+
+# ----------------------------------------------------------------
+# Focuses: the user says what kind of task a message is
+# ----------------------------------------------------------------
+from core import focus as _fx
+from core.planner import CAPABILITY_TYPES_TOOLS_ONLY as _ALL_TOOLS
+
+check("a slash command picks a focus for one message and is removed from it",
+      _fx.parse_command("/web who won the race") == ("web", "who won the race")
+      and _fx.parse_command("/WRITE a poem") == ("writing", "a poem")
+      and _fx.parse_command("/find my fees receipt") == ("find", "my fees receipt"))
+check("a path or an unknown command is not taken for a focus",
+      _fx.parse_command("/usr/bin is a folder") == (None, "/usr/bin is a folder")
+      and _fx.parse_command("what is 1/2") == (None, "what is 1/2"))
+
+_all = set(_ALL_TOOLS)
+check("a focus narrows an open-ended request to its own tools",
+      _fx.narrow(_all, "files", _all) == (set(_fx.FILE_TOOLS), False)
+      and _fx.narrow(_all, "web", _all) == ({"web.search"}, False))
+check("inside a focus, the planner's own domain pick is cut to the overlap",
+      _fx.narrow({"filesystem.read", "web.search"}, "files", _all) == ({"filesystem.read"}, False))
+check("a request plainly outside the focus is answered as general",
+      _fx.narrow({"weather.current", "web.search"}, "files", _all)
+      == ({"weather.current", "web.search"}, True))
+check("general leaves the planner's choice alone",
+      _fx.narrow({"weather.current"}, "general", _all) == ({"weather.current"}, False))
+
+
+class _SchemaModel:
+    """Answers the planner and records which step types it was offered."""
+    def complete(self, system, message, schema=None, num_predict=None, think=False):
+        self.enum = schema["properties"]["step"]["properties"]["type"]["enum"]
+        return _json.dumps({"done": True})
+
+
+_sm = _SchemaModel()
+from core.planner import Planner as _RealPlanner
+_RealPlanner(_sm).plan_step(ConversationState(), "make me something", focus="code")
+check("the planner is offered only the focus's tools",
+      set(_sm.enum) == set(_fx.FOCUSES["code"]["tools"]), f"got: {_sm.enum}")
+
+
+class _NoRouter:
+    def route(self, state, message):
+        raise AssertionError("the router must not be called inside a focus")
+
+
+_writer = build_agent(FakePlanner([]), FakeExecutor({"success": True}), FakeModel({}))
+_writer.router = _NoRouter()
+_writer.turn_focus = "writing"
+check("writing skips routing and planning and answers as chat",
+      _writer._respond("a four-line poem about rain") == "chat reply"
+      and not _writer.executor.calls)
+
+_files_exec = FakeExecutor({"success": True, "data": "Hostel fee: 45,000 rupees, paid 3 July."})
+_files_agent = build_agent(
+    FakePlanner([{"type": "filesystem.read", "args": {"path": "C:/x/fees.txt"}}]),
+    _files_exec,
+    FakeModel({"evidence": ["S1"], "answer": "The hostel fee was 45,000 rupees, paid 3 July."}),
+)
+_files_agent.router = _NoRouter()
+_files_agent.turn_focus = "files"
+_files_answer = _files_agent._respond("how much was the hostel fee in my fees file")
+check("files skips routing and goes straight to the planner",
+      _files_exec.calls and _files_exec.calls[0]["type"] == "filesystem.read", f"got: {_files_answer!r}")
+
+_styled_files = Agent._styled(_NS(response_style=None, detailed_style=None, detailed_answers=False,
+                                  turn_focus="files"), "BASE")
+check("a focus adds its own answer instructions",
+      _styled_files.startswith("BASE") and "FOCUS: FILES" in _styled_files)
+
+check("the page offers focuses, slash commands and Find's buttons",
+      'id="focus-button"' in _page and 'id="slash-menu"' in _page
+      and '"/focuses"' in _js and '"/focus"' in _js and "find-card" in _js
+      and "/find/preview?path=" in _js)
+
+# ----------------------------------------------------------------
+# Find: one file among the user's folders, confirmed by the user
+# ----------------------------------------------------------------
+import tempfile as _tf
+from services import file_finder as _ffm
+from core import find_mode as _fm
+
+_froot = Path(_tf.mkdtemp(prefix="athena-find-"))
+_fcache = Path(_tf.mkdtemp(prefix="athena-find-cache-")) / "cache.json"
+(_froot / "notes").mkdir()
+(_froot / "notes" / "shopping.txt").write_text("milk, eggs, bread", encoding="utf-8")
+(_froot / "notes" / "Scan_0412.txt").write_text("Tuition fee receipt. Amount paid: 45,000.", encoding="utf-8")
+(_froot / "IMG_2201.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+(_froot / ".env").write_text("SECRET=1", encoding="utf-8")
+(_froot / "node_modules").mkdir()
+(_froot / "node_modules" / "fees.js").write_text("x", encoding="utf-8")
+
+_finder = _ffm.FileFinder(roots=[_froot], cache_path=_fcache)
+_listed = {Path(f["path"]).name for f in _finder.files(refresh=True)}
+check("find lists the folders' files but never secrets or tool folders",
+      {"shopping.txt", "Scan_0412.txt", "IMG_2201.jpg"} <= _listed
+      and ".env" not in _listed and "fees.js" not in _listed, f"got: {_listed}")
+
+_checked_models = []
+
+
+def _fake_check(request, entry, text, terms):
+    _checked_models.append(entry["name"])
+    return ("fee" in (text or "").lower(), "a tuition fee receipt")
+
+
+_real = (_fm.finder, _fm.search_terms, _fm.check, _fm.read_image)
+_fm.finder = lambda: _finder
+_fm.search_terms = lambda request: (["fee", "fees", "tuition", "receipt"], "either")
+_fm.check = _fake_check
+_images_read = []
+_fm.read_image = lambda path: (_images_read.append(path), "a photo of a beach")[1]
+try:
+    _find_agent = build_agent(FakePlanner([]), FakeExecutor({"success": True}), FakeModel({}))
+    _find_agent.router = _NoRouter()
+    _find_agent.turn_focus = "find"
+    _offer = _find_agent._respond("find the file with my fees data")
+    _card = _find_agent.last_find_card
+    check("find offers the matching file and asks if it is the one",
+          "Is this the one?" in _offer and _card and _card["type"] == "offer"
+          and _card["name"] == "Scan_0412.txt", f"got: {_offer!r} {_card}")
+    check("the content search reads documents before any image",
+          not _images_read)
+
+    _find_agent.turn_focus = "general"
+    _more = _find_agent._respond("no")
+    check("no sets the offer aside and keeps looking, through images too",
+          _find_agent.last_find_card["type"] in ("done", "progress")
+          and _images_read and "Scan_0412.txt" not in _more, f"got: {_more!r}")
+
+    _find_agent.turn_focus = "find"
+    _find_agent._respond("find my tuition fee receipt")
+    _yes = _find_agent._respond("yes")
+    check("yes ends the search and opens the file for follow-ups",
+          "Found it" in _yes and _find_agent.state.find is None
+          and _find_agent.state.last_file_path.endswith("Scan_0412.txt"), f"got: {_yes!r}")
+
+    _find_agent._respond("find my tuition fee receipt")
+    _find_agent.turn_focus = "general"
+    check("stop ends the search",
+          _find_agent._respond("stop") == "Stopped searching." and _find_agent.state.find is None)
+
+    _cached = _ffm.FileFinder(roots=[_froot], cache_path=_fcache)
+    check("what an image or document says is kept, so nothing is read twice",
+          any(p.endswith("IMG_2201.jpg") for p in _cached._cache)
+          and any(p.endswith("Scan_0412.txt") for p in _cached._cache))
+finally:
+    _fm.finder, _fm.search_terms, _fm.check, _fm.read_image = _real
+
+check("find's replies are recognised: yes, no and stop, and nothing else",
+      _fm.reply_kind("Yes!") == "yes" and _fm.reply_kind("keep looking") == "no"
+      and _fm.reply_kind("stop") == "stop" and _fm.reply_kind("what does it say") is None)
+_order_search = {"request": "the file with my fees data", "likely": "document", "checked": [],
+                 "terms": ["fees", "payment", "invoice", "receipt"]}
+_order_files = [
+    {"path": "C:/d/invoice.pdf", "name": "invoice.pdf", "mtime": 300, "kind": "document", "size": 1},
+    {"path": "C:/d/HostelFees2026.pdf", "name": "HostelFees2026.pdf", "mtime": 100, "kind": "document", "size": 1},
+    {"path": "C:/Data/notes.txt", "name": "notes.txt", "mtime": 400, "kind": "document", "size": 1},
+]
+_named_order = [e["name"] for s, e in _fm._candidates(_order_search, _order_files) if s == "name"]
+check("the user's own words outrank the model's alternatives, and a folder name alone is not a name match",
+      _named_order == ["HostelFees2026.pdf", "invoice.pdf"], f"got: {_named_order}")
+check("find always uses the small model",
+      _fm.small_model().model_name == __import__("config").FIND_MODEL)
 
 # ----------------------------------------------------------------
 print("\n" + "=" * 55)

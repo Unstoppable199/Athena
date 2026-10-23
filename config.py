@@ -60,6 +60,10 @@ FAST_MODEL = os.environ.get("ATHENA_FAST_MODEL", "qwen3:8b")
 FAST_VISION_MODEL = os.environ.get("ATHENA_FAST_VISION_MODEL", "gemma3:4b")
 EMBED_MODEL = os.environ.get("ATHENA_EMBED_MODEL", "nomic-embed-text")
 
+# Find (core/find_mode.py) always uses this small model, whatever mode
+# is selected: it reads images, and the search needs no large model.
+FIND_MODEL = os.environ.get("ATHENA_FIND_MODEL", FAST_VISION_MODEL)
+
 # Ultra mode: a mid-size Ollama model gathers evidence with tools, then a
 # very large GGUF model served by llama.cpp writes the answer. The large
 # model is far bigger than RAM, so llama.cpp memory-maps it and pages

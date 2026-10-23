@@ -1231,13 +1231,13 @@
      opens is where the modes are actually explained. A native <select>
      could only show one word per mode, in an operating-system menu
      that ignored the page's colours. */
-  .mode-picker {
+  .mode-picker, .focus-picker {
     position: relative;
     flex-shrink: 0;
     margin-bottom: 8px;      /* lifts it level with the send button */
   }
 
-  #mode-button {
+  #mode-button, #focus-button {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -1253,23 +1253,24 @@
     transition: color .15s ease, border-color .15s ease, background .15s ease;
   }
 
-  #mode-button svg { width: 18px; height: 18px; transition: transform .15s ease; }
-  #mode-button[aria-expanded="true"] svg { transform: rotate(180deg); }
+  #mode-button svg, #focus-button svg { width: 18px; height: 18px; transition: transform .15s ease; }
+  #mode-button[aria-expanded="true"] svg, #focus-button[aria-expanded="true"] svg { transform: rotate(180deg); }
 
-  #mode-button:hover, #mode-button[aria-expanded="true"] {
+  #mode-button:hover, #mode-button[aria-expanded="true"],
+  #focus-button:hover, #focus-button[aria-expanded="true"] {
     color: var(--text);
     border-color: var(--accent);
     background: var(--accent-soft);
   }
 
-  #mode-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  #mode-button:focus-visible, #focus-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
   /* Greyed out while a model is loading or a reply is running, so it
      cannot be changed mid-load or under a turn that is still using it. */
-  #mode-button:disabled { opacity: 0.45; cursor: wait; }
+  #mode-button:disabled, #focus-button:disabled { opacity: 0.45; cursor: wait; }
 
   /* Opens upward: the bar sits at the bottom of the window. */
-  #mode-menu {
+  #mode-menu, #focus-menu, #slash-menu {
     position: absolute;
     right: 0;
     bottom: calc(100% + 14px);
@@ -1287,7 +1288,7 @@
     animation: rise 0.14s ease-out;
   }
 
-  #mode-menu[hidden] { display: none; }
+  #mode-menu[hidden], #focus-menu[hidden], #slash-menu[hidden] { display: none; }
 
   @keyframes rise {
     from { opacity: 0; transform: translateY(6px); }
@@ -1370,6 +1371,35 @@
     background: var(--accent-soft);
     border-color: var(--accent);
   }
+
+  /* The focus picker opens from its own button, left of the mode. A
+     focus other than General is shown in the accent colour, so it is
+     never forgotten that answers are being narrowed. */
+  #focus-button.narrowed { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+
+  /* Slash commands, offered as soon as "/" is typed. Opens above the
+     input bar, left-aligned with it. */
+  #composer { position: relative; }
+  #slash-menu { left: 0; right: auto; bottom: calc(100% + 10px); width: 420px; }
+  #slash-menu .mode-option[aria-selected="true"] { background: var(--accent-soft); border-left-color: var(--accent); }
+
+  /* Find's card under its reply: the file offered, why, and buttons. */
+  .find-card { display: grid; gap: 10px; margin-top: 12px; }
+  .find-card img { max-width: 280px; max-height: 280px; border-radius: 10px; border: 1px solid var(--border); }
+  .find-card .find-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .find-card button {
+    padding: 8px 16px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--panel-raised);
+    color: var(--text);
+    font: inherit;
+    font-size: 16px;
+    cursor: pointer;
+  }
+  .find-card button.primary { background: var(--accent-soft); border-color: var(--accent); }
+  .find-card button:hover:not(:disabled) { border-color: var(--accent); }
+  .find-card button:disabled { opacity: 0.45; cursor: default; }
 
   /* The send button is an arrow, not the word "Send", so it is square:
      width and height must match to stay a circle. */
@@ -1799,8 +1829,8 @@
     .footer-inner { width: 100%; }   /* full width - no room to narrow it */
     textarea { font-size: 17px; padding: 8px 0; }
     #inputbar { padding: 6px 6px 6px 12px; gap: 8px; }
-    .mode-picker { margin-bottom: 2px; }
-    #mode-button { height: 36px; padding: 0 10px 0 12px; font-size: 14px; }
+    .mode-picker, .focus-picker { margin-bottom: 2px; }
+    #mode-button, #focus-button { height: 36px; padding: 0 10px 0 12px; font-size: 14px; }
     #mode-menu { right: -50px; }
     #send { width: 38px; height: 38px; font-size: 16px; }
     .hint { font-size: 13px; }
@@ -2140,9 +2170,25 @@
         <button id="remove-image" type="button" title="Remove image">&times;</button>
       </div>
 
+      <div id="slash-menu" role="listbox" aria-label="Commands" hidden></div>
       <div id="inputbar">
         <textarea id="input" rows="1" aria-label="Message Athena"
                   placeholder="Talk to Athena..."></textarea>
+        <!-- The focus picker: what the messages are about (General, Files,
+             Code...). Like a skill in Claude; a slash command at the
+             start of a message picks one for that message only. -->
+        <div class="focus-picker">
+          <button id="focus-button" type="button" aria-haspopup="listbox"
+                  aria-expanded="false" aria-controls="focus-menu"
+                  title="What your messages are about">
+            <span id="focus-current">General</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M6 15l6-6 6 6" fill="none" stroke="currentColor"
+                    stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <div id="focus-menu" role="listbox" aria-label="Focus" hidden></div>
+        </div>
         <!-- The mode picker: the current mode's name, opening a menu
              above the bar that describes every mode and its model. -->
         <div class="mode-picker">
