@@ -4894,6 +4894,24 @@ try:
           and not _bad_dirs["ok"] and not _key_dirs["ok"]
           and _webapp.agent.search_folders == _ok_dirs["selected"], f"got: {_ok_dirs} {_bad_dirs}")
     _rc.post("/search-folders", json={"folders": []})
+
+    _opened = []
+    _real_open = _webapp._open_on_desktop
+    _webapp._open_on_desktop = lambda path, folder: _opened.append((path, folder))
+    _offered_file = str(Path(__file__).resolve())
+    _real_state_find = getattr(_webapp.agent.state, "find", None)
+    try:
+        _webapp.agent.state.find = {"offered": _offered_file}
+        _open_ok = _rc.post("/find/open", json={"path": _offered_file, "folder": True}).json()
+        _open_other = _rc.post("/find/open", json={"path": str(Path.home() / "secret.txt")}).json()
+        _webapp.agent.state.find = None
+        _open_gone = _rc.post("/find/open", json={"path": _offered_file}).json()
+    finally:
+        _webapp._open_on_desktop = _real_open
+        _webapp.agent.state.find = _real_state_find
+    check("find opens only the file it is offering",
+          _open_ok["ok"] and _opened == [(_offered_file, True)]
+          and not _open_other["ok"] and not _open_gone["ok"], f"got: {_open_ok} {_open_other} {_opened}")
 finally:
     _webapp.agent = _real_agent
     _shutil.rmtree(_rename_dir, ignore_errors=True)
@@ -6823,6 +6841,8 @@ _scoped_finder = _ffm.FileFinder(roots=[_inner], cache_path=_fcache)
 check("find lists only the chosen folders",
       {Path(f["path"]).name for f in _scoped_finder.files(refresh=True)} == {"shopping.txt", "Scan_0412.txt"})
 
+check("find's card can open the file or its folder",
+      '"/find/open"' in _js and "Show in folder" in _js)
 check("the focus menu offers folders to search under Files and Find",
       '"/search-folders"' in _js and "folderRow(item)" in _js and "athena-folders" in _js)
 

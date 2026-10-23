@@ -7,6 +7,7 @@ bound to 127.0.0.1, not exposed on the network.
 """
 
 import base64
+import os
 import math
 import subprocess
 import copy
@@ -520,6 +521,50 @@ def set_search_folders(request: SearchFoldersRequest):
 
     agent.search_folders = chosen
     return {"ok": True, "selected": chosen}
+
+
+class FindOpenRequest(BaseModel):
+    path: str
+    # True opens the folder with the file selected, instead of the file.
+    folder: bool = False
+
+
+def _open_on_desktop(path: str, folder: bool):
+    """Open a file in its usual app, or its folder with it selected."""
+
+    if sys.platform == "win32":
+        if folder:
+            subprocess.Popen(["explorer", "/select,", path])
+        else:
+            os.startfile(path)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", path] if folder else ["open", path])
+    else:
+        subprocess.Popen(["xdg-open", str(Path(path).parent) if folder else path])
+
+
+@app.post("/find/open")
+def find_open(request: FindOpenRequest):
+    """Open the file Find is offering, so the user can check it is the
+    right one without copying the path.
+
+    Only the file currently offered can be opened - never an arbitrary
+    path - and only on this computer's own desktop.
+    """
+
+    search = getattr(getattr(agent, "state", None), "find", None) or {}
+    offered = search.get("offered")
+
+    if not offered or request.path != offered or not Path(offered).is_file():
+        return {"ok": False, "error": "That file is no longer being offered."}
+
+    try:
+        _open_on_desktop(offered, request.folder)
+    except Exception as error:
+        print(f"[FIND] could not open {offered}: {error}")
+        return {"ok": False, "error": "Couldn't open it."}
+
+    return {"ok": True}
 
 
 @app.get("/find/preview")

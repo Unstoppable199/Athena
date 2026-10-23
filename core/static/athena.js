@@ -1597,6 +1597,34 @@
         actions.appendChild(button);
       }
 
+      /* Open the offered file, or its folder, to check it is the right
+         one - instead of copying the path into Explorer. Only works
+         while it is still the file on offer. */
+      if (opts.find.type === "offer") {
+        const peek = document.createElement("div");
+        peek.className = "find-actions";
+        for (const [label, folder] of [["Open file", false], ["Show in folder", true]]) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = label;
+          button.addEventListener("click", async () => {
+            try {
+              const res = await fetch("/find/open", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ path: opts.find.path, folder }),
+              });
+              const data = await res.json();
+              if (!data.ok) alert(data.error || "Couldn't open it.");
+            } catch (err) {
+              alert("Couldn't reach Athena to open it.");
+            }
+          });
+          peek.appendChild(button);
+        }
+        card.appendChild(peek);
+      }
+
       card.appendChild(actions);
       bubble.appendChild(card);
     }
