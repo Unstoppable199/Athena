@@ -1692,6 +1692,14 @@
         card.appendChild(img);
       }
 
+      /* For a document: the lines that matched. */
+      if (opts.find.type === "offer" && opts.find.snippet) {
+        const quote = document.createElement("blockquote");
+        quote.className = "find-snippet";
+        quote.textContent = opts.find.snippet;
+        card.appendChild(quote);
+      }
+
       const actions = document.createElement("div");
       actions.className = "find-actions";
       const choices = opts.find.type === "offer"

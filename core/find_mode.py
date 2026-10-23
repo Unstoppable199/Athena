@@ -309,6 +309,21 @@ def _where(search: dict) -> str:
     return ", ".join(roots)
 
 
+SNIPPET_CHARS = 320
+
+
+def snippet(entry: dict, terms) -> str:
+    """The lines of a document around its first matching word, for the
+    card, so most offers can be judged without opening the file.
+    Images show the image itself instead."""
+
+    if entry["kind"] != "document":
+        return ""
+    text = finder(_ROOTS).cached_text(entry) or ""
+    part = " ".join(_ff.excerpt(text, terms, width=SNIPPET_CHARS).split())
+    return part[:SNIPPET_CHARS] + ("…" if len(part) > SNIPPET_CHARS else "")
+
+
 def _search_turn(agent, message: str) -> str:
     search = agent.state.find
     entry, reason = next_match(search)
@@ -319,6 +334,7 @@ def _search_turn(agent, message: str) -> str:
         return _reply(agent, message, _offer_text(entry, reason), {
             "type": "offer", "path": entry["path"], "name": entry["name"],
             "modified": modified, "reason": reason, "image": entry["kind"] == "image",
+            "snippet": snippet(entry, search["terms"]),
         })
 
     if search.get("exhausted"):

@@ -1939,6 +1939,9 @@ _CODE_TYPES = {"python.run", "code.run", "code.generate"}
 # it was given.
 _LIVE_DATA_TYPES = {"weather.current", "finance.quote", "finance.exchange"}
 
+# Results Ultra answers straight from the tool, without its 235B writer.
+_ULTRA_DIRECT_TYPES = _LIVE_DATA_TYPES | {"system.datetime"}
+
 
 # Requests where the code itself is the deliverable.
 _CODE_IS_THE_POINT_RE = re.compile(
@@ -5141,9 +5144,16 @@ Return only the answer.""",
         # Formatting it in code saves a model call and prevents a model
         # from dropping conditions, changing a number, or replying with
         # Python's bare True/False representation.
-        # Skipped in Ultra mode, where the point is that the large model
-        # writes every answer.
-        if len(steps) == 1 and len(results) == 1 and getattr(self, "composer_model", None) is None:
+        # In Ultra mode the large model writes every other answer, but
+        # not these: a time, the weather, a share price or an exchange
+        # rate is the tool's figure either way, and the 235B writer
+        # spent ten to fifteen minutes rephrasing one (measured: the
+        # London weather took 12.8 minutes). Here it takes seconds.
+        ultra = getattr(self, "composer_model", None) is not None
+        if (
+            len(steps) == 1 and len(results) == 1
+            and (not ultra or steps[0]["type"] in _ULTRA_DIRECT_TYPES)
+        ):
             direct_answer = _structured_result_answer(
                 grounding_request, steps[0], results[0]
             )

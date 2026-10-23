@@ -6783,6 +6783,8 @@ try:
     _find_agent.turn_focus = "find"
     _offer = _find_agent._respond("find the file with my fees data")
     _card = _find_agent.last_find_card
+    check("find's card quotes the lines of the document that matched",
+          "Tuition fee receipt" in (_card or {}).get("snippet", "") and 'find-snippet' in _js, f"got: {_card}")
     check("find offers the matching file and asks if it is the one",
           "Is this the one?" in _offer and _card and _card["type"] == "offer"
           and _card["name"] == "Scan_0412.txt", f"got: {_offer!r} {_card}")
@@ -6852,6 +6854,40 @@ try:
 finally:
     _fm.finder, _fm.search_terms, _fm.check, _fm.read_image = _real
     (_froot / "notes" / "Fee_receipt_2.txt").unlink()
+
+# Ultra answers live data straight from the tool, not with its writer
+class _NeverWrite:
+    label = "Big"
+    def start(self, *a, **k):
+        raise AssertionError("the 235B writer must not start for live data")
+
+
+import core.ultra_mode as _um
+_PARIS = {"success": True, "data": {
+    "place": "Paris", "conditions": "clear", "temperature": 18, "temperature_unit": "C",
+    "feels_like": 17, "humidity": 50, "humidity_unit": "%", "precipitation": 0,
+    "precipitation_unit": "mm", "wind_speed": 5, "wind_unit": "km/h", "observed_at": "now",
+    "timezone": "Europe/Paris"}}
+
+
+def _gather_weather(agent, request, steps, results, executed, seen, need=None):
+    step = {"type": "weather.current", "args": {"location": "Paris"}}
+    steps.append(step)
+    results.append(_PARIS)
+    executed.append({"step": step, "result": _PARIS})
+    return 1
+
+
+_real_gather = _um.gather
+_um.gather = _gather_weather
+try:
+    _ultra_live = build_agent(FakePlanner([]), FakeExecutor(_PARIS), FakeModel({}))
+    _ultra_live.composer_model = _NeverWrite()
+    _ultra_answer = _ultra_live._respond("how warm is it in paris right now")
+finally:
+    _um.gather = _real_gather
+check("ultra answers the weather from the tool in seconds, without its writer",
+      "18" in _ultra_answer and "Paris" in _ultra_answer, f"got: {_ultra_answer!r}")
 
 # Confining Files and Find to chosen folders
 from services.filesystem import FilesystemService as _FSS
