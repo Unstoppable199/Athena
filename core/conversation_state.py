@@ -77,6 +77,11 @@ class ConversationState:
     # session, not after a restart.
     find: dict = None
 
+    # Code Athena wrote but has not run, waiting for the user's yes
+    # (core/code_approval.py): the step, the code and the request it
+    # answers. Not saved with the conversation.
+    pending_code: dict = None
+
     # Sources used by the most recently completed answer. This is
     # response metadata, not conversation memory, so it is deliberately
     # rebuilt each turn and is not sent back to the model.

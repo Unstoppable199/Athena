@@ -151,6 +151,8 @@ class ChatResponse(BaseModel):
     # still going ("progress"), or a finished one ("done"). None for
     # every other reply.
     find: dict | None = None
+    # Code waiting for the user's yes before it runs.
+    approval: dict | None = None
 
 
 class ModeRequest(BaseModel):
@@ -1400,6 +1402,7 @@ def _answer(
                 getattr(getattr(agent, "state", None), "last_sources", []) or []
             ),
             find=getattr(agent, "last_find_card", None),
+            approval=getattr(agent, "last_code_card", None),
         )
 
     except Stopped:

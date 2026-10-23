@@ -40,6 +40,9 @@ from config import EMBED_MODEL, WORKSPACE_DIR
 # keep_alive=-1 and holds the card; this one is a guest.
 EMBED_KEEP_ALIVE = "5m"
 
+# Where the index used to be saved. It is kept in memory only now: it
+# holds chunks of the user's documents' text, which should not sit in a
+# file. The old file is deleted on first use if it is still there.
 INDEX_PATH = WORKSPACE_DIR / "semantic_index.json"
 
 # Documents worth reading. Images are absent: they need OCR per page,
@@ -199,6 +202,11 @@ class SemanticIndex:
         self.filesystem = filesystem
         self.path = Path(path or INDEX_PATH)
         self._entries = None
+        # The old on-disk copy, from before the index was memory only.
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
         # When the last index() finished, for deciding when to refresh.
         self._indexed_at = None
 
@@ -207,26 +215,10 @@ class SemanticIndex:
     # ------------------------------------------------------------
 
     def _load(self) -> list:
+        """The index, in memory only: built on the first search of a
+        session and gone when Athena closes."""
 
-        if self._entries is not None:
-            return self._entries
-
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            self._entries = data.get("entries") or []
-            self._indexed_at = data.get("indexed_at")
-
-            # Vectors from another embedding model have another meaning
-            # (and often another length - zip() then compared half of
-            # each, quietly), so they are thrown away and rebuilt.
-            if data.get("model") != EMBED_MODEL:
-                if self._entries:
-                    print(f"[SEMANTIC] index was built with {data.get('model')}, "
-                          f"not {EMBED_MODEL} - rebuilding")
-                self._entries = []
-                self._indexed_at = None
-
-        except (OSError, ValueError, AttributeError):
+        if self._entries is None:
             self._entries = []
 
         return self._entries
@@ -242,22 +234,7 @@ class SemanticIndex:
             return None
 
     def _save(self):
-
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-
-        temporary = self.path.with_suffix(".json.tmp")
-
-        try:
-            temporary.write_text(
-                json.dumps({"model": EMBED_MODEL,
-                            "indexed_at": self._indexed_at,
-                            "entries": self._entries or []}),
-                encoding="utf-8",
-            )
-            os.replace(temporary, self.path)
-
-        except OSError as error:
-            print(f"[SEMANTIC] could not save the index: {error}")
+        """Nothing is written: the index stays in memory (see INDEX_PATH)."""
 
     # ------------------------------------------------------------
     # Building

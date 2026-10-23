@@ -4,6 +4,7 @@ Athena
 Main entry point.
 """
 
+import os
 import sys
 import tempfile
 import threading
@@ -153,12 +154,38 @@ def run_terminal():
         agent.shutdown()
 
 
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def network_refusal(host: str, environ=None):
+    """Why Athena won't listen on `host`, or None if it may.
+
+    Athena has no login: anything that can reach it can read saved
+    conversations, read files and run code. So it only listens on this
+    computer unless ATHENA_ALLOW_NETWORK=1 says otherwise, on purpose.
+    """
+
+    environ = os.environ if environ is None else environ
+    if host in LOOPBACK_HOSTS or environ.get("ATHENA_ALLOW_NETWORK") == "1":
+        return None
+    return (
+        f"ATHENA_HOST is {host!r}, which would let other devices reach Athena, "
+        "and Athena has no login. Set ATHENA_HOST=127.0.0.1, or set "
+        "ATHENA_ALLOW_NETWORK=1 if you really mean to expose it."
+    )
+
+
 def run_web():
 
     print("=" * 49)
     print("Athena")
     print("=" * 49)
     print()
+
+    refused = network_refusal(ATHENA_HOST)
+    if refused:
+        print(refused)
+        sys.exit(1)
 
     import uvicorn
 

@@ -7018,6 +7018,88 @@ check("the writer sends that key with every request",
       "Authorization" in Path(_lcm.__file__).read_text(encoding="utf-8")
       and "Bearer {getattr(self, '_api_key'" in Path(_lcm.__file__).read_text(encoding="utf-8"))
 
+# Code Athena wrote runs unseen only when it just computes, or when the
+# user asked for it to be run.
+from core import code_approval as _ca
+check("plain computation needs no approval; files, programs and tricks do",
+      _ca.is_pure_computation("import math\nprint(round(10000 * 1.07 ** 10, 2))")
+      and not _ca.is_pure_computation("import os\nprint(os.listdir('.'))")
+      and not _ca.is_pure_computation("print(open('C:/x.txt').read())")
+      and not _ca.is_pure_computation("__import__('subprocess').run('calc')")
+      and not _ca.is_pure_computation("print(().__class__.__bases__)")
+      and not _ca.is_pure_computation("import requests"))
+check("asking to run code counts as consent; a plain question does not",
+      _ca.asks_to_run("write a program and run it") and _ca.asks_to_run("execute this")
+      and not _ca.asks_to_run("what folder am I in"))
+
+from core.execution_manager import ExecutionManager as _RealExecutor
+_ran = []
+
+
+class _SpyExecutor(_RealExecutor):
+    def _execute_step(self, tool, args):
+        result = super()._execute_step(tool, args)
+        if tool in ("code.run", "python.run"):
+            _ran.append(args.get("code"))
+        return result
+
+
+_risky = "import os\nprint(len(os.listdir('.')) >= 0)"
+
+
+def _code_agent(code):
+    a = build_agent(FakePlanner([{"type": "code.run", "args": {"code": code}}]),
+                    _SpyExecutor(FakeModel({})),
+                    FakeModel({"evidence": ["S1"], "answer": "True"}))
+    a.router = FakeRouter("capability")
+    return a
+
+
+_ask_agent = _code_agent(_risky)
+_ask = _ask_agent.respond("how many things are in this folder")
+check("code that does more than compute is shown, not run",
+      "Should I run it?" in _ask and "import os" in _ask and not _ran
+      and _ask_agent.state.pending_code and _ask_agent.last_code_card == {"type": "approve"},
+      f"got: {_ask!r}")
+_after = _ask_agent.respond("run it")
+check("run it runs exactly the code shown and answers the original question",
+      _ran == [_risky] and _ask_agent.state.pending_code is None and "Should I run it?" not in _after,
+      f"got: {_after!r} ran={_ran}")
+
+_ran.clear()
+_no_agent = _code_agent(_risky)
+_no_agent.respond("how many things are in this folder")
+check("don't run leaves the code unrun",
+      _no_agent.respond("don't run") == "Okay, I didn't run it." and not _ran
+      and _no_agent.state.pending_code is None)
+
+_ran.clear()
+_sum_agent = _code_agent("print(sum(range(1, 101)))")
+_sum_agent.respond("what is the sum of 1 to 100")
+check("a plain calculation still runs straight away", _ran == ["print(sum(range(1, 101)))"])
+
+_ran.clear()
+_asked_agent = _code_agent(_risky)
+_asked_agent.respond("write code that counts the files here and run it")
+check("code the user asked to run runs without asking", _ran == [_risky])
+
+check("the page shows Run it / Don't run for code waiting on a yes",
+      "opts.approval" in _js and "Don't run" in _js)
+
+from main import network_refusal as _net
+check("Athena refuses to listen beyond this computer unless told to on purpose",
+      _net("127.0.0.1", {}) is None and _net("localhost", {}) is None
+      and _net("0.0.0.0", {}) and _net("0.0.0.0", {"ATHENA_ALLOW_NETWORK": "1"}) is None)
+
+from services import semantic_index as _si
+_si_dir = Path(_tf.mkdtemp(prefix="athena-index-"))
+(_si_dir / "old.json").write_text('{"entries": [{"path": "x", "chunks": ["secret text"]}]}', encoding="utf-8")
+_mem_index = _si.SemanticIndex(_IndexFS(), _si_dir / "old.json")
+_mem_index._entries = [{"path": "y", "chunks": ["new"], "vectors": [[1.0]], "name": "y"}]
+_mem_index._save()
+check("the document index lives in memory only, and the old file is deleted",
+      not (_si_dir / "old.json").exists() and not any(_si_dir.iterdir()))
+
 check("find always uses the small model",
       _fm.small_model().model_name == __import__("config").FIND_MODEL)
 

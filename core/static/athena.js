@@ -1755,6 +1755,30 @@
       bubble.appendChild(card);
     }
 
+    /* Code waiting for a yes: the buttons send the words, so typing
+       "run it" or "don't run" works the same. */
+    if (opts.approval && opts.approval.type === "approve") {
+      const card = document.createElement("div");
+      card.className = "find-card";
+      const actions = document.createElement("div");
+      actions.className = "find-actions";
+      for (const [label, words, primary] of [["Run it", "run it", true], ["Don't run", "don't run", false]]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        if (primary) button.className = "primary";
+        button.addEventListener("click", () => {
+          if (answering || switchingMode) return;
+          actions.querySelectorAll("button").forEach((b) => (b.disabled = true));
+          input.value = words;
+          send();
+        });
+        actions.appendChild(button);
+      }
+      card.appendChild(actions);
+      bubble.appendChild(card);
+    }
+
     row.appendChild(bubble);
 
     /* Copy an answer as plain text. */
@@ -2525,7 +2549,8 @@
       stopped: data.stopped,
       error: data.error,
       sources: data.sources || [],
-      find: data.find || null
+      find: data.find || null,
+      approval: data.approval || null
     });
 
     /* No chime for stopped or failed work - the sound means "your answer is

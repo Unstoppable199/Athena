@@ -70,6 +70,7 @@ from core import ultra_mode
 from core import focus as _focus
 # Same as ultra_mode: find_mode reads this module's PROGRESS at call time.
 from core import find_mode
+from core import code_approval
 
 DEFAULT_BUDGET = 250
 DETAIL_BUDGET = 900
@@ -3362,6 +3363,10 @@ class Agent:
         self.turn_focus = _focus.DEFAULT_FOCUS
         # The card for the last Find reply, if any, for the interface.
         self.last_find_card = None
+        # Code the user said yes to this session, by fingerprint, and
+        # the card asking about code not yet run.
+        self._approved_code = set()
+        self.last_code_card = None
         # Folders the Files and Find focuses search, picked by the user.
         # Empty means the usual ones (Documents, Desktop, Downloads,
         # Pictures, OneDrive).
@@ -4027,6 +4032,18 @@ ANSWER
         command_focus, message = _focus.parse_command(message)
         self.turn_focus = command_focus or _focus.resolve(getattr(self, "focus", None))
         self.last_find_card = None
+        self.last_code_card = None
+        self._turn_request = message
+
+        # Code runs only after the user's yes when it does more than
+        # compute and they didn't ask for it to be run.
+        executor = getattr(self, "executor", None)
+        if executor is not None and hasattr(type(executor), "code_gate"):
+            approved = getattr(self, "_approved_code", None)
+            if approved is None:
+                approved = self._approved_code = set()
+            executor.code_gate = lambda tool, args: code_approval.check(
+                tool, args, getattr(self, "_turn_request", ""), approved)
 
         # The chosen folders confine searches in Files and Find only;
         # every other turn searches as before.
@@ -4055,6 +4072,26 @@ ANSWER
                 print(f"[STORE] could not save the conversation: {error}")
 
             return answer
+
+        except code_approval.CodeNeedsApproval as pending:
+            # Nothing of the half-done turn is kept except the question
+            # and the code shown for approval.
+            self.state = original
+            reply = code_approval.approval_text(pending.code)
+            original.messages.append({"role": "user", "content": message})
+            original.messages.append({"role": "assistant", "content": reply})
+            original.pending_code = {
+                "tool": pending.tool, "args": pending.step_args, "code": pending.code,
+                "request": getattr(self, "_turn_request", message),
+            }
+            self.last_code_card = {"type": "approve"}
+            PROGRESS.finish_turn()
+            print("[CODE] waiting for the user's approval before running")
+            try:
+                self._persist()
+            except Exception as error:
+                print(f"[STORE] could not save the conversation: {error}")
+            return reply
 
         except Exception:
             self.state = original
@@ -4153,6 +4190,27 @@ ANSWER
         # to look for, and it replied that the information wasn't in
         # the file. The original request is restored here instead.
         grounding_request = message
+
+        # A yes or no to code shown for approval on the last turn.
+        approved_run = None
+        pending_code = getattr(self.state, "pending_code", None)
+        if pending_code:
+            self.state.pending_code = None
+            verdict = code_approval.reply_kind(message)
+            if verdict == "decline":
+                reply = "Okay, I didn't run it."
+                self.state.messages.append({"role": "user", "content": message})
+                self.state.messages.append({"role": "assistant", "content": reply})
+                return reply
+            if verdict == "approve":
+                approved_run = {"type": pending_code["tool"], "args": pending_code["args"]}
+                grounding_request = pending_code["request"]
+                self._turn_request = grounding_request
+                approved = getattr(self, "_approved_code", None)
+                if approved is None:
+                    approved = self._approved_code = set()
+                approved.add(code_approval.fingerprint(pending_code["code"]))
+                print("[CODE] approved -> running the code shown")
 
         if _DELETE_LOCAL_RE.search(message or ""):
             reply = (
@@ -4316,6 +4374,11 @@ ANSWER
                 self.state.pending_lookup = missing_subject_capability(message)
 
                 return missing
+
+        if approved_run:
+            forced_step, earlier, pending_route = approved_run, None, False
+
+        self._turn_request = grounding_request
 
         # -----------------------------
         # Step 1 - Route
