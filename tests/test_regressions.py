@@ -4922,11 +4922,14 @@ try:
         _webapp.agent.state.find = {"offered": _offered_file}
         _open_ok = _rc.post("/find/open", json={"path": _offered_file, "folder": True}).json()
         _open_other = _rc.post("/find/open", json={"path": str(Path.home() / "secret.txt")}).json()
+        _open_script = _rc.post("/find/open", json={"path": _offered_file, "folder": False}).json()
         _webapp.agent.state.find = None
         _open_gone = _rc.post("/find/open", json={"path": _offered_file}).json()
     finally:
         _webapp._open_on_desktop = _real_open
         _webapp.agent.state.find = _real_state_find
+    check("find never opens a program or script, only shows it in its folder",
+          not _open_script["ok"] and "Show in folder" in _open_script["error"], f"got: {_open_script}")
     check("find opens only the file it is offering",
           _open_ok["ok"] and _opened == [(_offered_file, True)]
           and not _open_other["ok"] and not _open_gone["ok"], f"got: {_open_ok} {_open_other} {_opened}")
@@ -6748,7 +6751,6 @@ from services import file_finder as _ffm
 from core import find_mode as _fm
 
 _froot = Path(_tf.mkdtemp(prefix="athena-find-"))
-_fcache = Path(_tf.mkdtemp(prefix="athena-find-cache-")) / "cache.json"
 (_froot / "notes").mkdir()
 (_froot / "notes" / "shopping.txt").write_text("milk, eggs, bread", encoding="utf-8")
 (_froot / "notes" / "Scan_0412.txt").write_text("Tuition fee receipt. Amount paid: 45,000.", encoding="utf-8")
@@ -6757,7 +6759,7 @@ _fcache = Path(_tf.mkdtemp(prefix="athena-find-cache-")) / "cache.json"
 (_froot / "node_modules").mkdir()
 (_froot / "node_modules" / "fees.js").write_text("x", encoding="utf-8")
 
-_finder = _ffm.FileFinder(roots=[_froot], cache_path=_fcache)
+_finder = _ffm.FileFinder(roots=[_froot])
 _listed = {Path(f["path"]).name for f in _finder.files(refresh=True)}
 check("find lists the folders' files but never secrets or tool folders",
       {"shopping.txt", "Scan_0412.txt", "IMG_2201.jpg"} <= _listed
@@ -6809,7 +6811,23 @@ try:
     check("stop ends the search",
           _find_agent._respond("stop") == "Stopped searching." and _find_agent.state.find is None)
 
-    _cached = _ffm.FileFinder(roots=[_froot], cache_path=_fcache)
+    _cached = _ffm.FileFinder(roots=[_froot])
+    check("what find reads is kept in memory only, never written to disk",
+          not hasattr(_ffm, "CACHE_PATH") and not hasattr(_ffm.FileFinder, "save")
+          and not any(_froot.rglob("*.json")) and "json" not in vars(_ffm))
+    _before_cap, _before_cache = _ffm.CACHE_LIMIT, dict(_ffm._CACHE)
+    _ffm.CACHE_LIMIT = 2
+    try:
+        _ffm._CACHE.clear()
+        for _i in range(3):
+            _finder.remember({"path": f"C:/cap/{_i}.txt", "mtime": 1, "size": 1}, "x")
+        _capped = list(_ffm._CACHE)
+    finally:
+        _ffm.CACHE_LIMIT = _before_cap
+        _ffm._CACHE.clear()
+        _ffm._CACHE.update(_before_cache)
+    check("find's memory is capped, forgetting the oldest first",
+          _capped == ["C:/cap/1.txt", "C:/cap/2.txt"], f"got: {_capped}")
     check("what an image or document says is kept, so nothing is read twice",
           any(p.endswith("IMG_2201.jpg") for p in _cached._cache)
           and any(p.endswith("Scan_0412.txt") for p in _cached._cache))
@@ -6917,7 +6935,7 @@ _scope_agent.respond("what's the weather")
 check("chosen folders apply in Files and Find only",
       _in_files == [str(_inner)] and _scope_agent.executor.filesystem.search_roots is None)
 
-_scoped_finder = _ffm.FileFinder(roots=[_inner], cache_path=_fcache)
+_scoped_finder = _ffm.FileFinder(roots=[_inner])
 check("find lists only the chosen folders",
       {Path(f["path"]).name for f in _scoped_finder.files(refresh=True)} == {"shopping.txt", "Scan_0412.txt"})
 
@@ -6930,6 +6948,75 @@ check("find's card can open the file or its folder",
       '"/find/open"' in _js and "Show in folder" in _js)
 check("the focus menu offers folders to search under Files and Find",
       '"/search-folders"' in _js and "folderRow(item)" in _js and "athena-folders" in _js)
+
+_stage_files = [
+    {"path": "C:/d/fees_photo.jpg", "name": "fees_photo.jpg", "mtime": 900, "kind": "image", "size": 1},
+    {"path": "C:/d/beach.jpg", "name": "beach.jpg", "mtime": 800, "kind": "image", "size": 1},
+    {"path": "C:/d/notes.pdf", "name": "notes.pdf", "mtime": 700, "kind": "document", "size": 1},
+    {"path": "C:/d/HostelFees.pdf", "name": "HostelFees.pdf", "mtime": 100, "kind": "document", "size": 1},
+]
+_stage_order = [(s, e["name"]) for s, e in _fm._candidates(
+    {"request": "my fees", "terms": ["fees"], "likely": "image", "checked": []}, _stage_files)]
+check("find checks named files, then other documents, then named images, then other images",
+      _stage_order == [("name", "HostelFees.pdf"), ("document", "notes.pdf"),
+                       ("image-name", "fees_photo.jpg"), ("image", "beach.jpg")], f"got: {_stage_order}")
+from services.python_runner import child_environment as _child_env
+_kept = _child_env({"PATH": "p", "SystemRoot": "C:\\Windows", "OPENAI_API_KEY": "sk", "GEMINI_API_KEY": "g",
+                    "GITHUB_TOKEN": "t", "DB_PASSWORD": "x", "ATHENA_ULTRA_MODEL_PATH": "m"})
+check("scripts Athena runs never see API keys, tokens or passwords",
+      sorted(_kept) == ["ATHENA_ULTRA_MODEL_PATH", "PATH", "SystemRoot"], f"got: {sorted(_kept)}")
+
+import models.llamacpp_model as _lcm
+_started, _posted = {}, {}
+
+
+class _FakeProc:
+    pid = 1
+    def poll(self):
+        return None
+
+
+_real_popen, _real_get, _real_post, _real_kill = (_lcm.subprocess.Popen, _lcm.requests.get,
+                                                  _lcm.requests.post, _lcm._kill_with_parent)
+_health_calls = []
+
+
+def _fake_get(url, timeout=None):
+    _health_calls.append(url)
+    if len(_health_calls) == 1:
+        raise _lcm.requests.RequestException("nothing on the port yet")
+    class _Ok:
+        status_code = 200
+        def json(self):
+            return {"status": "ok"}
+    return _Ok()
+
+
+# Only the writer's own Popen is faked; hardware and --help probes elsewhere
+# keep the real subprocess module.
+_real_subprocess = _lcm.subprocess
+_lcm.subprocess = __import__("types").SimpleNamespace(
+    **{k: getattr(_real_subprocess, k) for k in dir(_real_subprocess) if not k.startswith("__")})
+_lcm.subprocess.Popen = lambda cmd, **kw: (_started.__setitem__("cmd", cmd), _FakeProc())[1]
+_lcm.requests.get = _fake_get
+_lcm._kill_with_parent = lambda process: None
+try:
+    _llm = _lcm.LlamaCppModel(label="Probe", exe="llama-server", model_path="m.gguf", port=18081,
+                              extra_args="", timeout=5)
+    try:
+        _llm.start()
+    except Exception:
+        pass
+    _cmd = _started.get("cmd") or []
+finally:
+    _lcm.subprocess = _real_subprocess
+    _lcm.requests.get, _lcm._kill_with_parent = _real_get, _real_kill
+_key = _cmd[_cmd.index("--api-key") + 1] if "--api-key" in _cmd else ""
+check("llama-server is started with a fresh random API key",
+      len(_key) >= 24 and _key == getattr(_llm, "_api_key", None), f"got: {_cmd}")
+check("the writer sends that key with every request",
+      "Authorization" in Path(_lcm.__file__).read_text(encoding="utf-8")
+      and "Bearer {getattr(self, '_api_key'" in Path(_lcm.__file__).read_text(encoding="utf-8"))
 
 check("find always uses the small model",
       _fm.small_model().model_name == __import__("config").FIND_MODEL)

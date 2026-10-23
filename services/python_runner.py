@@ -5,10 +5,29 @@ Executes Python files and captures the results.
 """
 
 import os
+import re
 import subprocess
 import sys
 import threading
 from pathlib import Path
+
+
+# Environment variables that look like credentials. Athena loads .env
+# into its own environment, so without this every script it runs -
+# including code a model wrote, possibly steered by a web page - could
+# read API keys and tokens and print or send them.
+_SECRET_NAME = re.compile(
+    r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|AUTH|COOKIE|SESSION|PRIVATE)",
+    re.IGNORECASE,
+)
+
+
+def child_environment(environ=None) -> dict:
+    """The environment for a script Athena runs, without anything that
+    looks like a secret."""
+
+    environ = os.environ if environ is None else environ
+    return {k: v for k, v in environ.items() if not _SECRET_NAME.search(k)}
 
 
 class PythonRunnerService:
@@ -66,7 +85,7 @@ class PythonRunnerService:
 
             # UTF-8 both ways. On Windows a child printing "₹" crashed with
             # UnicodeEncodeError, and "25°C ✓" came back as "25Â°C âœ“".
-            env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+            env = {**child_environment(), "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
 
             process = subprocess.Popen(
                 [sys.executable, str(file)],

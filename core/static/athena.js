@@ -1726,7 +1726,10 @@
       if (opts.find.type === "offer") {
         const peek = document.createElement("div");
         peek.className = "find-actions";
-        for (const [label, folder] of [["Open file", false], ["Show in folder", true]]) {
+        const peeks = opts.find.openable === false
+          ? [["Show in folder", true]]
+          : [["Open file", false], ["Show in folder", true]];
+        for (const [label, folder] of peeks) {
           const button = document.createElement("button");
           button.type = "button";
           button.textContent = label;

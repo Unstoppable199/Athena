@@ -171,40 +171,45 @@ def check(request: str, entry: dict, text: str, terms) -> tuple:
 # ----------------------------------------------------------------
 
 def _candidates(search: dict, files: list):
-    """Files to check, in order, as (stage, entry)."""
+    """Files to check, in order, as (stage, entry):
+
+    1. files (not images) whose names match,
+    2. documents whose names don't, by what is inside them,
+    3. images whose names match,
+    4. images whose names don't.
+
+    Images come last because each takes a few seconds to read.
+    """
 
     terms = search["terms"]
     done = set(search["checked"])
     fresh = [f for f in files if f["path"] not in done]
 
-    # 1. File names. A folder name alone ("Payments", "Data") is not
-    # enough to ask the model about every file inside it; it only
-    # moves those files up in the stages below.
-    # The user's own words outrank the model's alternatives: asked for
-    # "fees", HostelFees2026.pdf comes before an invoice for a phone.
-    # Plurals are cut so "fees" also finds feereceipt.jpeg.
+    # A name match is a search word in the file's own name. A folder
+    # name alone ("Payments", "Data") is not enough; it only moves its
+    # files up within a stage. The user's own words outrank the model's
+    # alternatives: asked for "fees", HostelFees2026.pdf comes before an
+    # invoice for a phone. Plurals are cut so "fees" finds feereceipt.
     own = {w.rstrip("s") for w in _ff.words(search["request"]) if len(w.rstrip("s")) > 2}
 
     def own_hits(entry):
         name = entry["name"].lower()
         return sum(1 for w in own if w in name)
 
-    named = sorted((f for f in fresh if _ff.term_hits(f["name"], terms) or own_hits(f)),
-                   key=lambda f: (-own_hits(f), -_ff.name_score(f, terms), -f["mtime"]))
-    for entry in named:
-        yield "name", entry
+    def name_matches(entry):
+        return bool(_ff.term_hits(entry["name"], terms) or own_hits(entry))
 
-    named_paths = {f["path"] for f in named}
+    by_name = lambda f: (-own_hits(f), -_ff.name_score(f, terms), -f["mtime"])
 
-    # 2. Inside documents, then 3. images - the other way round when the
-    # small model thought the file is likely a photo or scan.
-    documents = sorted((f for f in fresh if f["kind"] == "document" and f["path"] not in named_paths),
+    files_named = sorted((f for f in fresh if f["kind"] != "image" and name_matches(f)), key=by_name)
+    documents = sorted((f for f in fresh if f["kind"] == "document" and not name_matches(f)),
                        key=lambda f: _ff.document_priority(f, terms))
-    images = sorted((f for f in fresh if f["kind"] == "image" and f["path"] not in named_paths),
+    images_named = sorted((f for f in fresh if f["kind"] == "image" and name_matches(f)), key=by_name)
+    images = sorted((f for f in fresh if f["kind"] == "image" and not name_matches(f)),
                     key=lambda f: _ff.image_priority(f, terms))
-    order = (("image", images), ("document", documents)) if search["likely"] == "image" \
-        else (("document", documents), ("image", images))
-    for stage, entries in order:
+
+    for stage, entries in (("name", files_named), ("document", documents),
+                           ("image-name", images_named), ("image", images)):
         for entry in entries:
             yield stage, entry
 
@@ -229,39 +234,37 @@ def next_match(search: dict):
     files = finder(search.get("roots")).files()
     terms = search["terms"]
 
-    try:
-        for stage, entry in _candidates(search, files):
+    for stage, entry in _candidates(search, files):
 
-            if time.time() - started > TURN_SECONDS or checks >= MAX_CHECKS_PER_TURN:
-                return None, None
+        if time.time() - started > TURN_SECONDS or checks >= MAX_CHECKS_PER_TURN:
+            return None, None
 
-            _agent.PROGRESS.set(
-                {"name": "Checking files whose names match",
-                 "document": "Reading your documents",
-                 "image": "Reading your images"}[stage] + f" · {len(search['checked'])} checked",
-                "plan",
-            )
+        _agent.PROGRESS.set(
+            {"name": "Checking files whose names match",
+             "document": "Reading your documents",
+             "image-name": "Reading images whose names match",
+             "image": "Reading your images"}[stage] + f" · {len(search['checked'])} checked",
+            "plan",
+        )
 
-            search["checked"].append(entry["path"])
-            search["counts"][stage] = search["counts"].get(stage, 0) + 1
-            text = _contents(entry)
+        search["checked"].append(entry["path"])
+        counted = "image" if stage == "image-name" else stage
+        search["counts"][counted] = search["counts"].get(counted, 0) + 1
+        text = _contents(entry)
 
-            # Content stages only ask the model about files whose text
-            # mentions a search word: reading is the cost there, and a
-            # check per unrelated file would double it.
-            if stage != "name" and not _ff.term_hits(text, terms):
-                continue
+        # Content stages only ask the model about files whose text
+        # mentions a search word: reading is the cost there, and a
+        # check per unrelated file would double it.
+        if stage not in ("name", "image-name") and not _ff.term_hits(text, terms):
+            continue
 
-            checks += 1
-            matches, reason = check(search["request"], entry, text, terms)
-            if matches:
-                return entry, reason
+        checks += 1
+        matches, reason = check(search["request"], entry, text, terms)
+        if matches:
+            return entry, reason
 
-        search["exhausted"] = True
-        return None, None
-
-    finally:
-        finder(search.get("roots")).save()
+    search["exhausted"] = True
+    return None, None
 
 
 # ----------------------------------------------------------------
@@ -335,6 +338,9 @@ def _search_turn(agent, message: str) -> str:
             "type": "offer", "path": entry["path"], "name": entry["name"],
             "modified": modified, "reason": reason, "image": entry["kind"] == "image",
             "snippet": snippet(entry, search["terms"]),
+            # Only documents and images may be opened: anything else
+            # (a program, a script, a shortcut) would run.
+            "openable": entry["kind"] in ("document", "image"),
         })
 
     if search.get("exhausted"):

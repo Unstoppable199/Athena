@@ -631,6 +631,13 @@ def find_open(request: FindOpenRequest):
     if not offered or request.path != offered or not Path(offered).is_file():
         return {"ok": False, "error": "That file is no longer being offered."}
 
+    # Opening a program, script or shortcut would run it: a download
+    # named fee_receipt.exe must not start from a click on a search
+    # result. Those can only be shown in their folder.
+    if not request.folder and _file_finder.kind_of(offered) not in ("document", "image"):
+        return {"ok": False, "error": "Only documents and images open from here; "
+                                      "use Show in folder for this one."}
+
     try:
         _open_on_desktop(offered, request.folder)
     except Exception as error:

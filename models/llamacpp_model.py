@@ -13,6 +13,7 @@ it never competes with the gatherer model for VRAM or RAM.
 import ctypes
 import json
 import re
+import secrets
 import shlex
 import subprocess
 import sys
@@ -156,8 +157,14 @@ class LlamaCppModel(BaseModel):
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         limits = resource_limits.load()
 
+        # A new random key for every start. Without one, llama-server
+        # answers any web page open in the browser (it allows every
+        # origin), so a site could use the model while it is loaded. The
+        # key is only ever in memory.
+        self._api_key = secrets.token_urlsafe(24)
+
         self._process = subprocess.Popen(
-            self._command(limits),
+            self._command(limits) + ["--api-key", self._api_key],
             stdout=self._log,
             stderr=subprocess.STDOUT,
             creationflags=flags,
@@ -282,6 +289,7 @@ class LlamaCppModel(BaseModel):
         with requests.post(
             f"{self.base_url}/v1/chat/completions",
             json=payload,
+            headers={"Authorization": f"Bearer {getattr(self, '_api_key', '')}"},
             stream=True,
             # Connect quickly, then allow the whole answer's worth of
             # silence: prefill alone can take a long time.

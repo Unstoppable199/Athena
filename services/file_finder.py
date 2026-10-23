@@ -4,12 +4,17 @@ Finding one file among everything in the user's own folders.
 "Find the file with my fees data" names no file. The document might be
 called fees.pdf, or Scan_20241203.pdf with "Tuition fee" inside it, or
 it might be a photo of a receipt. So the search goes from cheap to
-expensive, and keeps what it learned:
+expensive, and remembers what it read while Athena is running:
 
 1. names and folders, for every file under the roots: free;
-2. the text inside documents: read once, then kept in a cache;
+2. the text inside documents: read once per session;
 3. images, read by a small vision model: the slowest step, so the
-   likeliest images go first and each image is only ever read once.
+   likeliest images go first and each image is read once per session.
+
+What a file says is kept in memory only, never written to disk: a copy
+of what receipts and ID documents say, sitting in a file, would be the
+most sensitive thing Athena stores. It is cleared when Athena closes,
+and capped at CACHE_LIMIT files.
 
 The roots are fixed: Documents, Desktop, Downloads, Pictures and
 OneDrive. Secrets (.env, keys, the folders that hold them) are never
@@ -19,13 +24,11 @@ This module only finds and reads. Which candidate is offered, and the
 conversation around it, live in core/find_mode.py.
 """
 
-import json
 import os
 import re
 import time
 from pathlib import Path
 
-from config import WORKSPACE_DIR
 from services.filesystem import FilesystemService
 
 
@@ -33,7 +36,13 @@ DOCUMENTS = {".pdf", ".docx", ".xlsx", ".xls", ".pptx", ".txt", ".md", ".csv", "
 # What the vision model accepts.
 IMAGES = {".jpg", ".jpeg", ".png", ".webp"}
 
-CACHE_PATH = WORKSPACE_DIR / "find_cache.json"
+# Files whose text is remembered at once; the oldest are forgotten first.
+CACHE_LIMIT = 5000
+
+# path -> {mtime, size, text}, in memory only, shared by every search in
+# this session (a new folder choice starts a new file list, not a new
+# cache). Ordered oldest first, so the cap drops the oldest.
+_CACHE = {}
 
 # Characters of a document's or image's text kept for matching. Enough
 # for a receipt, a form or the first pages of a report, which is where a
@@ -105,33 +114,16 @@ def term_hits(text: str, terms) -> list:
 class FileFinder:
     """The file list for the roots, and a cache of what each file says."""
 
-    def __init__(self, roots=None, cache_path: Path = None, filesystem=None):
+    def __init__(self, roots=None, filesystem=None):
         self.roots = [Path(r) for r in (roots if roots is not None else default_roots())]
-        self.cache_path = cache_path or CACHE_PATH
         self.filesystem = filesystem or FilesystemService()
         self._files = None
         self._listed_at = 0.0
-        self._cache = self._load()
+        self._cache = _CACHE
 
     # ------------------------------------------------------------
-    # The cache: path -> {mtime, size, text}
+    # The cache: path -> {mtime, size, text}, in memory only
     # ------------------------------------------------------------
-
-    def _load(self) -> dict:
-        try:
-            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
-
-    def save(self):
-        try:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.cache_path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(self._cache), encoding="utf-8")
-            temporary.replace(self.cache_path)
-        except OSError as error:
-            print(f"[FIND] could not save the cache: {error}")
 
     def cached_text(self, entry: dict):
         """What a file says, if it was read since it last changed."""
@@ -142,9 +134,12 @@ class FileFinder:
         return None
 
     def remember(self, entry: dict, text: str):
+        self._cache.pop(entry["path"], None)
         self._cache[entry["path"]] = {
             "mtime": entry["mtime"], "size": entry["size"], "text": (text or "")[:TEXT_CHARS],
         }
+        while len(self._cache) > CACHE_LIMIT:
+            self._cache.pop(next(iter(self._cache)))
 
     # ------------------------------------------------------------
     # Listing
