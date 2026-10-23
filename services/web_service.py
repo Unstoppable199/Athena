@@ -404,6 +404,33 @@ class WebService:
             for tag in soup(strip_tags):
                 tag.decompose()
 
+            # One line per table row. Split cell by cell, the 2026
+            # results table became "Singapore", "11 Oct", "Max",
+            # "Verstappen" on separate lines, and relevance ranking kept
+            # only the lap times - the one source listing every race's
+            # date and winner said neither.
+            # Each cell is labelled with its column: a bare "Max Verstappen"
+            # in a row does not say he won, and the outcome check rightly
+            # refused to let an answer claim it.
+            for table in soup.find_all("table"):
+                header = None
+                for row in table.find_all("tr"):
+                    cells = [
+                        cell.get_text(" ", strip=True)
+                        for cell in row.find_all(["td", "th"])
+                    ]
+                    if header is None and row.find("th") and not row.find("td"):
+                        header = cells
+                        line = " | ".join(cell for cell in cells if cell)
+                    elif header and len(header) == len(cells):
+                        line = " | ".join(
+                            f"{name}: {value}" if name else value
+                            for name, value in zip(header, cells) if value
+                        )
+                    else:
+                        line = " | ".join(cell for cell in cells if cell)
+                    row.replace_with("\n" + line + "\n")
+
             text = soup.get_text(separator="\n", strip=True)
 
             lines = []

@@ -65,6 +65,12 @@ class ConversationState:
     # or query without asking a planner to reconstruct it.
     last_capability_steps: list = field(default_factory=list)
 
+    # The last few live lookups, each with the request that ran it.
+    # last_capability_steps only covers the previous turn, and the
+    # planner sees six messages; "going back to the currency question"
+    # ten turns later needs the 250 USD -> INR arguments from here.
+    lookup_history: list = field(default_factory=list)
+
     # Sources used by the most recently completed answer. This is
     # response metadata, not conversation memory, so it is deliberately
     # rebuilt each turn and is not sent back to the model.
