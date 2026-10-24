@@ -4050,7 +4050,8 @@ ANSWER
         filesystem = getattr(getattr(self, "executor", None), "filesystem", None)
         if filesystem is not None:
             folders = list(getattr(self, "search_folders", None) or [])
-            filesystem.search_roots = folders if folders and self.turn_focus in ("files", "find") else None
+            filesystem.search_roots = (
+                folders if folders and self.turn_focus in ("files", "fileall", "find", "findall") else None)
 
         if command_focus:
             print(f"[FOCUS] /{_focus.FOCUSES[command_focus]['command']} -> {command_focus} for this message")
@@ -4715,12 +4716,15 @@ Return only the answer.""",
         # that matches (small model, chosen folders), each is read as a
         # step of its own, and the answer is composed and checked over
         # all of them - so every figure still cites the file it came from.
+        turn_focus = getattr(self, "turn_focus", None)
         if (
             not forced_step
-            and getattr(self, "turn_focus", None) == "files"
-            and find_mode.asks_across_files(grounding_request)
+            and (turn_focus == "fileall"
+                 or (turn_focus == "files" and find_mode.asks_across_files(grounding_request)))
         ):
-            paths = find_mode.collect(self, grounding_request)
+            paths = find_mode.collect(
+                self, grounding_request,
+                limit=find_mode.FILEALL_LIMIT if turn_focus == "fileall" else find_mode.COLLECT_LIMIT)
             print(f"[FILES] across {len(paths)} file(s)")
             for path in paths:
                 step = {"type": "filesystem.read", "args": {"path": path}}

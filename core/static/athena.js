@@ -1680,6 +1680,70 @@
     /* Find asking "is this the one?": the image itself when it is one,
        and the answers as buttons. A button just sends its words, so
        typing "yes" or "no" works the same. */
+    /* Find all: every match, each with its own Open / Show in folder. */
+    if (opts.find && opts.find.type === "list" && Array.isArray(opts.find.items) && opts.find.items.length) {
+      const list = document.createElement("div");
+      list.className = "find-card find-list";
+      for (const item of opts.find.items) {
+        const entry = document.createElement("div");
+        entry.className = "find-item";
+        const name = document.createElement("div");
+        name.className = "find-item-name";
+        name.textContent = item.name + " \u00b7 " + item.modified;
+        name.title = item.path;
+        entry.appendChild(name);
+        if (item.reason) {
+          const why = document.createElement("div");
+          why.className = "find-item-why";
+          why.textContent = item.reason;
+          entry.appendChild(why);
+        }
+        const buttons = document.createElement("div");
+        buttons.className = "find-actions";
+        const peeks = item.openable === false ? [["Show in folder", true]] : [["Open file", false], ["Show in folder", true]];
+        for (const [label, folder] of peeks) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = label;
+          button.addEventListener("click", async () => {
+            try {
+              const res = await fetch("/find/open", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ path: item.path, folder }),
+              });
+              const data = await res.json();
+              if (!data.ok) alert(data.error || "Couldn't open it.");
+            } catch (err) {
+              alert("Couldn't reach Athena to open it.");
+            }
+          });
+          buttons.appendChild(button);
+        }
+        entry.appendChild(buttons);
+        list.appendChild(entry);
+      }
+      if (!opts.find.done) {
+        const more = document.createElement("div");
+        more.className = "find-actions";
+        for (const [label, words, primary] of [["Keep looking", "keep looking", true], ["Stop", "stop", false]]) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = label;
+          if (primary) button.className = "primary";
+          button.addEventListener("click", () => {
+            if (answering || switchingMode) return;
+            more.querySelectorAll("button").forEach((b) => (b.disabled = true));
+            input.value = words;
+            send();
+          });
+          more.appendChild(button);
+        }
+        list.appendChild(more);
+      }
+      bubble.appendChild(list);
+    }
+
     if (opts.find && (opts.find.type === "offer" || opts.find.type === "progress")) {
       const card = document.createElement("div");
       card.className = "find-card";

@@ -130,6 +130,17 @@ FOCUSES = {
         "style": FILES_STYLE,
         "route": False,
     },
+    "fileall": {
+        "label": "Files: all",
+        "command": "fileall",
+        "blurb": "One answer across every matching file, such as the total of all your receipts.",
+        "tools": FILE_TOOLS,
+        "style": FILES_STYLE + """
+- The answer covers several files: say what each one contributes, then
+  give the combined answer.
+""",
+        "route": False,
+    },
     "code": {
         "label": "Code",
         "command": "code",
@@ -161,6 +172,14 @@ FOCUSES = {
         "blurb": "Writing and conversation, with no lookups.",
         "tools": frozenset(),
         "style": WRITING_STYLE,
+        "route": False,
+    },
+    "findall": {
+        "label": "Find all",
+        "command": "findall",
+        "blurb": "Lists every matching file at once, or every copy of the file you have open.",
+        "tools": None,
+        "style": None,
         "route": False,
     },
     "find": {

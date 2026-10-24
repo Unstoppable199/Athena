@@ -628,9 +628,10 @@ def find_open(request: FindOpenRequest):
     """
 
     search = getattr(getattr(agent, "state", None), "find", None) or {}
-    offered = search.get("offered")
+    allowed = {search.get("offered")} | set(search.get("listed") or [])
+    offered = request.path if request.path in allowed - {None} else None
 
-    if not offered or request.path != offered or not Path(offered).is_file():
+    if not offered or not Path(offered).is_file():
         return {"ok": False, "error": "That file is no longer being offered."}
 
     # Opening a program, script or shortcut would run it: a download

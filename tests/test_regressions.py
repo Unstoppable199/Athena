@@ -6907,6 +6907,70 @@ finally:
 check("ultra answers the weather from the tool in seconds, without its writer",
       "18" in _ultra_answer and "Paris" in _ultra_answer, f"got: {_ultra_answer!r}")
 
+# Find all and Files all: every match, not one at a time
+_all_root = Path(_tf.mkdtemp(prefix="athena-findall-"))
+(_all_root / "a").mkdir()
+(_all_root / "b").mkdir()
+_inv_text = "Invoice No: INV-2026-00417\nAmount due: 12,400"
+(_all_root / "a" / "invoice.txt").write_text(_inv_text, encoding="utf-8")
+(_all_root / "b" / "copy_renamed.txt").write_text(_inv_text, encoding="utf-8")
+(_all_root / "b" / "email.txt").write_text("Re: payment for INV-2026-00417 received", encoding="utf-8")
+(_all_root / "b" / "Fee_receipt.txt").write_text("Tuition fee receipt, 45,000", encoding="utf-8")
+(_all_root / "b" / "notes.txt").write_text("shopping list", encoding="utf-8")
+_all_finder = _ffm.FileFinder(roots=[_all_root])
+_all_finder.files(refresh=True)
+
+
+def _all_check(request, entry, text, terms):
+    hit = [t for t in terms if t.lower() in (text or "").lower() or t.lower() in entry["name"].lower()]
+    return bool(hit), "mentions " + ", ".join(hit) if hit else ""
+
+
+_real = (_fm.finder, _fm.search_terms, _fm.check, _fm.read_image)
+_fm.finder = lambda *roots: _all_finder
+_fm.check = _all_check
+_fm.read_image = lambda path: ""
+try:
+    _fm.search_terms = lambda request: (["fee", "receipt", "invoice"], "document")
+    _fa = build_agent(FakePlanner([]), FakeExecutor({"success": True}), FakeModel({}))
+    _fa.router = _NoRouter()
+    _fa.turn_focus = "findall"
+    _list_reply = _fa._respond("all my fee receipts and invoices")
+    _card = _fa.last_find_card
+    _names = sorted(Path(i["path"]).name for i in _card["items"])
+    check("find all lists every match at once instead of asking about one",
+          _card["type"] == "list" and _card["done"] and "Fee_receipt.txt" in _names and "invoice.txt" in _names
+          and "notes.txt" not in _names and "Is this the one?" not in _list_reply, f"got: {_names}")
+    check("every listed file can be opened or shown from the list",
+          set(_fa.state.find["listed"]) == {i["path"] for i in _card["items"]})
+
+    _fb = build_agent(FakePlanner([]), FakeExecutor({"success": True}), FakeModel({}))
+    _fb.router = _NoRouter()
+    _fb.turn_focus = "find"
+    _fb.state.last_file_path = str(_all_root / "a" / "invoice.txt")
+    _fb._respond("find all occurrences of this invoice")
+    _found = {Path(i["path"]).name: i["reason"] for i in _fb.last_find_card["items"]}
+    check("find all of this file finds renamed copies and files that mention its number",
+          _found.get("copy_renamed.txt") == "an identical copy" and "email.txt" in _found
+          and "invoice.txt" not in _found and "Fee_receipt.txt" not in _found, f"got: {_found}")
+
+    _fm.search_terms = lambda request: (["fee", "receipt", "invoice"], "document")
+    _fc_exec = FakeExecutor({"success": True, "data": "Amount: 1"})
+    _fc = build_agent(FakePlanner([]), _fc_exec, FakeModel({"evidence": ["S1"], "answer": "Total 1."}))
+    _fc.router = _NoRouter()
+    _fc.turn_focus = "fileall"
+    _fc._respond("how much have I paid")
+    check("files all answers across every matching file, even without the word all",
+          len(_fc_exec.calls) >= 3 and all(s["type"] == "filesystem.read" for s in _fc_exec.calls),
+          f"got: {_fc_exec.calls}")
+finally:
+    _fm.finder, _fm.search_terms, _fm.check, _fm.read_image = _real
+
+check("findall and fileall are their own commands",
+      _fx.parse_command("/findall my invoices") == ("findall", "my invoices")
+      and _fx.parse_command("/fileall total paid") == ("fileall", "total paid")
+      and "find-list" in _js)
+
 # Confining Files and Find to chosen folders
 from services.filesystem import FilesystemService as _FSS
 from core.execution_manager import ExecutionManager as _EM
@@ -7099,6 +7163,20 @@ _mem_index._entries = [{"path": "y", "chunks": ["new"], "vectors": [[1.0]], "nam
 _mem_index._save()
 check("the document index lives in memory only, and the old file is deleted",
       not (_si_dir / "old.json").exists() and not any(_si_dir.iterdir()))
+
+_shared = _bench.share_gpu_layers({
+    "balanced": {"main": "gemma3:12b", "configs": [], "recommended": {"threads": 16, "gpu_layers": 45, "vram_gb": 7.23, "write_tps": 20.9}},
+    "max": {"main": "gemma3:12b", "configs": [{"stage": "gpu", "value": 45, "write_tps": 21.01},
+                                               {"stage": "gpu", "value": 46, "write_tps": 22.54}],
+            "recommended": {"threads": 16, "gpu_layers": 46, "vram_gb": 7.37, "write_tps": 22.5}},
+    "fast": {"main": "qwen3:8b", "configs": [], "recommended": {"gpu_layers": 37, "write_tps": 43.3}},
+})
+check("modes running the same model get the smaller GPU layer count, with the speed measured there",
+      _shared["max"]["recommended"]["gpu_layers"] == 45 and _shared["max"]["recommended"]["vram_gb"] == 7.23
+      and _shared["max"]["recommended"]["write_tps"] == 21.01
+      and _shared["max"]["recommended"]["measured_gpu_layers"] == 46
+      and _shared["balanced"]["recommended"]["gpu_layers"] == 45
+      and _shared["fast"]["recommended"]["gpu_layers"] == 37, f"got: {_shared}")
 
 check("find always uses the small model",
       _fm.small_model().model_name == __import__("config").FIND_MODEL)

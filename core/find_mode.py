@@ -410,6 +410,9 @@ _ACROSS = re.compile(
 )
 
 COLLECT_LIMIT = 8
+# /fileall reads more files, still bounded: every file's text goes into
+# one prompt, and the model's context has room for about this many.
+FILEALL_LIMIT = 15
 COLLECT_SECONDS = 120
 
 
@@ -449,6 +452,149 @@ def collect(agent, request: str, limit: int = COLLECT_LIMIT) -> list:
     return found
 
 
+
+# ----------------------------------------------------------------
+# Find all: every match at once, as a list
+# ----------------------------------------------------------------
+#
+# "/findall my invoices", or "find all ..." in Find, does not stop at
+# the first match to ask: it collects every file that matches and lists
+# them, each with Open file / Show in folder. "This" or "copies" with a
+# file open (one Find just found, say) looks for that file in
+# particular: identical copies, however renamed, and files that mention
+# its own identifiers, such as an invoice or order number.
+
+_WANTS_ALL = re.compile(r"\b(all|every|each|occurrences?|copies|duplicates?|everywhere)\b", re.IGNORECASE)
+_MEANS_OPEN_FILE = re.compile(
+    r"\b(this|that|it|same|copies|copy of|duplicates?|occurrences? of)\b", re.IGNORECASE)
+
+# Long numbers and letter-number codes: invoice, order, receipt and
+# roll numbers. Dates and plain years are left out.
+_IDENTIFIER = re.compile(r"\b(?=[A-Z0-9/-]*\d)[A-Z0-9][A-Z0-9/-]{5,}\b", re.IGNORECASE)
+
+FIND_ALL_SECONDS = 180
+FIND_ALL_LIMIT = 50
+
+
+def wants_all(message: str) -> bool:
+    return bool(_WANTS_ALL.search(message or ""))
+
+
+def _identifiers(text: str) -> list:
+    found = []
+    for match in _IDENTIFIER.findall(text or ""):
+        token = match.strip("/-")
+        if re.fullmatch(r"(19|20)\d\d", token) or re.fullmatch(r"\d{1,2}[/-]\d{1,2}[/-]\d{2,4}", token):
+            continue
+        if token.lower() not in (f.lower() for f in found):
+            found.append(token)
+    return found[:6]
+
+
+def _file_hash(path: str) -> str:
+    import hashlib
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _copies_of(source: str, files: list) -> list:
+    """Files with the same contents as `source`, however they are named."""
+
+    try:
+        size = Path(source).stat().st_size
+        wanted = _file_hash(source)
+    except OSError:
+        return []
+    same_size = [f for f in files if f["size"] == size and f["path"].lower() != source.lower()]
+    copies = []
+    for entry in same_size:
+        try:
+            if _file_hash(entry["path"]) == wanted:
+                copies.append(entry)
+        except OSError:
+            continue
+    return copies
+
+
+def _listed(entry: dict, reason: str, terms) -> dict:
+    return {
+        "path": entry["path"], "name": entry["name"],
+        "modified": datetime.fromtimestamp(entry["mtime"]).strftime("%d %b %Y"),
+        "reason": reason, "image": entry["kind"] == "image",
+        "snippet": snippet(entry, terms),
+        "openable": entry["kind"] in ("document", "image"),
+    }
+
+
+def _list_text(search: dict, items: list) -> str:
+    if not items:
+        text = "No matching files yet."
+    else:
+        lines = [f"{i}. {item['path']} ({item['modified']}){' - ' + item['reason'] if item['reason'] else ''}"
+                 for i, item in enumerate(items, 1)]
+        text = f"Found {len(items)} matching file{'s' if len(items) != 1 else ''}:\n" + "\n".join(lines)
+    if search.get("exhausted"):
+        return text + f"\n\nThat's everything in {_where(search)}."
+    return text + "\n\nI haven't checked everything yet. Say keep looking for more, or stop."
+
+
+def _find_all_turn(agent, message: str) -> str:
+    """Collect matches until everything is checked or time runs out."""
+
+    search = agent.state.find
+    items = search.setdefault("items", [])
+    started = time.time()
+
+    while not search["exhausted"] and len(items) < FIND_ALL_LIMIT \
+            and time.time() - started < FIND_ALL_SECONDS:
+        entry, reason = next_match(search)
+        if entry is not None:
+            items.append(_listed(entry, reason, search["terms"]))
+
+    search["listed"] = [item["path"] for item in items]
+    return _reply(agent, message, _list_text(search, items),
+                  {"type": "list", "items": items, "done": bool(search["exhausted"])})
+
+
+def start_all(agent, message: str) -> str:
+    """A new search that lists every match instead of asking about one."""
+
+    request = (message or "").strip()
+    if not request:
+        return _reply(agent, message, "What should I find all of? For example \"all my fee "
+                      "receipts\", or open a file and say \"find all copies of this\".")
+
+    _agent.PROGRESS.used("find")
+    _agent.PROGRESS.set("Working out what to look for", "plan")
+
+    roots = list(getattr(agent, "search_folders", None) or [])
+    source = getattr(agent.state, "last_file_path", None)
+    about_open_file = bool(source and Path(source).is_file() and _MEANS_OPEN_FILE.search(request))
+
+    items, terms, likely = [], [], "either"
+    if about_open_file:
+        # That file in particular: its own identifiers and name words.
+        text = finder(roots).document_text({
+            "path": source, "name": Path(source).name, "size": Path(source).stat().st_size,
+            "mtime": int(Path(source).stat().st_mtime), "kind": _ff.kind_of(source),
+        }) if _ff.kind_of(source) == "document" else ""
+        terms = _identifiers(text) + sorted(_ff.words(Path(source).stem))
+        _agent.PROGRESS.set("Looking for copies", "plan")
+        for entry in _copies_of(source, finder(roots).files()):
+            items.append(_listed(entry, "an identical copy", terms))
+        print(f"[FIND] all of {source!r}: {len(items)} copies, terms {terms}")
+    if not terms:
+        terms, likely = search_terms(request)
+
+    agent.state.find = {"request": request, "terms": terms, "likely": likely, "roots": roots,
+                        "checked": [source] if about_open_file else [], "counts": {},
+                        "offered": None, "exhausted": False, "all": True, "items": items}
+    agent.state.find["checked"] += [item["path"] for item in items]
+    return _find_all_turn(agent, message)
+
 def handles(agent, message: str, focus: str) -> bool:
     """Whether this message belongs to Find."""
 
@@ -458,10 +604,19 @@ def handles(agent, message: str, focus: str) -> bool:
         # Anything else ends the search: the user moved on.
         print("[FIND] new subject -> search ended")
         agent.state.find = None
-    return focus == "find"
+    return focus in ("find", "findall")
 
 
 def respond(agent, message: str) -> str:
-    if getattr(agent.state, "find", None):
+    search = getattr(agent.state, "find", None)
+    if search and search.get("all"):
+        if reply_kind(message) == "stop":
+            agent.state.find = None
+            return _reply(agent, message, "Stopped searching.", {"type": "done"})
+        _agent.PROGRESS.used("find")
+        return _find_all_turn(agent, message)
+    if search:
         return answer(agent, message)
+    if getattr(agent, "turn_focus", None) == "findall" or wants_all(message):
+        return start_all(agent, message)
     return start(agent, message)

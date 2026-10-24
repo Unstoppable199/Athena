@@ -347,6 +347,48 @@ def recommend_ollama(configs: list) -> dict:
     return recommended
 
 
+def share_gpu_layers(modes: dict) -> dict:
+    """Modes that run the same main model get the same GPU layer count:
+    the smallest any of them measured.
+
+    The layers that fit are the model's, not the mode's - Balanced and
+    Max both run gemma3:12b with the same context. But the last layer
+    sits within 50-100 MB of the card's edge, so which modes fit it
+    depends on what else held GPU memory while each was measured (47
+    fitted for Max and overflowed for Balanced a few minutes apart).
+    The smaller count fitted in both runs, so it is the one that holds
+    on a busy laptop.
+    """
+
+    by_model = {}
+    for name, data in modes.items():
+        rec = (data or {}).get("recommended") or {}
+        if (data or {}).get("main") and rec.get("gpu_layers") is not None:
+            by_model.setdefault(data["main"], []).append(name)
+
+    shared = {name: data for name, data in modes.items()}
+    for model, names in by_model.items():
+        if len(names) < 2:
+            continue
+        safest = min(names, key=lambda n: shared[n]["recommended"]["gpu_layers"])
+        layers = shared[safest]["recommended"]["gpu_layers"]
+        vram = shared[safest]["recommended"].get("vram_gb")
+        for name in names:
+            rec = shared[name]["recommended"]
+            if rec["gpu_layers"] != layers:
+                # Its speed is the one it measured at that layer count,
+                # when it has one, not the speed at its own count.
+                speeds = [c["write_tps"] for c in shared[name].get("configs") or []
+                          if c.get("stage") == "gpu" and c.get("value") == layers and c.get("write_tps")]
+                shared[name] = {**shared[name], "recommended": {
+                    **rec, "gpu_layers": layers, "vram_gb": vram,
+                    "write_tps": round(statistics.median(speeds), 2) if speeds else rec.get("write_tps"),
+                    "measured_gpu_layers": rec["gpu_layers"],
+                    "shared_with": safest,
+                }}
+    return shared
+
+
 def runs_for(speed, best) -> int:
     """How many runs a mode step needs: three within BORDERLINE of the
     5% line, two to confirm a clear slowdown, one when clearly fine."""
@@ -1150,11 +1192,11 @@ class BenchmarkRunner:
                 "hardware": {k: hardware.get(k) for k in
                              ("cpu", "cpu_threads", "cpu_physical", "gpu", "vram_gb", "ram_gb")},
                 "models": measured,
-                "modes": measured_modes,
+                "modes": share_gpu_layers(measured_modes),
             }
             _save_results(results)
             self.record({"kind": "finish", "recommended": {
-                name: data.get("recommended") for name, data in {**measured, **measured_modes}.items()}})
+                name: data.get("recommended") for name, data in {**measured, **results["modes"]}.items()}})
             self.state["done"] = self.state["total"]
             self.state["step"] = "Finished"
 
