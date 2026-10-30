@@ -2695,7 +2695,7 @@ check("failed and stopped turns do not illuminate Answer",
       and '"failed", "stopped"' in _SCRIPT)
 
 check("failed and stopped turns do not play the completion sound",
-      "if (!data.stopped && !data.error) beep();" in _SCRIPT)
+      "if (!data.stopped && !data.error) {\n      beep();\n      speak(data.response);" in _SCRIPT)
 
 check("capabilities get friendly labels without losing technical names",
       "TOOL_LABELS" in _SCRIPT
@@ -4894,6 +4894,29 @@ try:
           and not _bad_dirs["ok"] and not _key_dirs["ok"]
           and _webapp.agent.search_folders == _ok_dirs["selected"], f"got: {_ok_dirs} {_bad_dirs}")
     _rc.post("/search-folders", json={"folders": []})
+
+    import base64 as _b64
+    import numpy as _np
+    from services import speech as _sp
+    _heard = []
+    _real_tx = _sp.transcribe
+    _sp.transcribe = lambda audio: (_heard.append(audio), {"text": "what's the weather in Delhi", "language": "en", "seconds": 1.0})[1]
+    try:
+        _pcm = (_np.sin(_np.linspace(0, 200, 16000)) * 8000).astype("<i2").tobytes()
+        _tx = _rc.post("/transcribe", json={"audio": _b64.b64encode(_pcm).decode()}).json()
+        _tx_bad = _rc.post("/transcribe", json={"audio": "not base64!!"}).json()
+        _tx_long = _rc.post("/transcribe", json={"audio": _b64.b64encode(bytes(2 * 16000 * 121)).decode()}).json()
+    finally:
+        _sp.transcribe = _real_tx
+    check("speech is transcribed on this computer from the page's 16 kHz recording",
+          _tx == {"ok": True, "text": "what's the weather in Delhi", "language": "en", "seconds": 1.0}
+          and len(_heard) == 1 and len(_heard[0]) == 16000 and abs(float(_heard[0].max())) <= 1.0, f"got: {_tx}")
+    check("a damaged or over-long recording is refused",
+          not _tx_bad["ok"] and not _tx_long["ok"] and len(_heard) == 1)
+    check("the page knows whether voice is installed",
+          _rc.get("/voice").json() == {"available": _sp.available()})
+    check("a recording too short to hold a word is not sent to Whisper",
+          _sp.transcribe(_np.zeros(1000, dtype=_np.float32))["text"] == "")
 
     _webapp.agent.state.title = "Hostel / fees?"
     _webapp.agent.state.messages = [{"role": "user", "content": "how much?"},
@@ -7225,6 +7248,10 @@ check("a search checks remembered matches first, then changed files, then unread
 _cf2.files(refresh=True)
 check("entries for deleted files are dropped when the folders are listed again",
       _cfiles["old_receipt.txt"]["path"] not in _ffm._CACHE)
+
+check("the chat has a microphone and can read answers aloud with local voices only",
+      'id="mic"' in _page and 'id="speak-toggle"' in _page and '"/transcribe"' in _js
+      and "v.localService" in _js and "speak(data.response)" in _js)
 
 check("find always uses the small model",
       _fm.small_model().model_name == __import__("config").FIND_MODEL)

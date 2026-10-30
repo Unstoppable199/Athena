@@ -32,6 +32,7 @@ from config import (
 from core import __version__
 from core import focus as _focus
 from services import file_finder as _file_finder
+from services import speech as _speech
 from services.filesystem import FilesystemService as _FilesystemService
 
 _FILESYSTEM_SENSITIVE_DIRS = {d.lower() for d in _FilesystemService.SENSITIVE_DIRS}
@@ -498,6 +499,43 @@ def export_conversation():
     name, text = conversation_markdown(agent.state)
     return PlainTextResponse(text, media_type="text/markdown; charset=utf-8",
                              headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+class TranscribeRequest(BaseModel):
+    # Base64 of 16 kHz mono 16-bit little-endian samples, recorded by
+    # the page itself.
+    audio: str
+
+
+@app.get("/voice")
+def voice_status():
+    """Whether speaking to Athena works on this install."""
+
+    return {"available": _speech.available()}
+
+
+@app.post("/transcribe")
+def transcribe(request: TranscribeRequest):
+    """Turn the microphone's recording into text, on this computer."""
+
+    if not _speech.available():
+        return {"ok": False, "error": "Voice input isn't installed. See requirements-voice.txt."}
+
+    try:
+        raw = base64.b64decode(request.audio, validate=True)
+    except Exception:
+        return {"ok": False, "error": "That recording couldn't be read."}
+
+    if len(raw) > _speech.MAX_SECONDS * _speech.SAMPLE_RATE * 2:
+        return {"ok": False, "error": f"Recordings can be at most {_speech.MAX_SECONDS} seconds."}
+
+    try:
+        result = _speech.transcribe(_speech.pcm16_to_float(raw))
+    except Exception as error:
+        print(f"[VOICE] transcription failed: {error}")
+        return {"ok": False, "error": "Couldn't make out the recording."}
+
+    return {"ok": True, **result}
 
 
 @app.get("/search-folders")

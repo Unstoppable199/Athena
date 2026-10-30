@@ -1,0 +1,16 @@
+# Optional: speaking to Athena (the chat's microphone button).
+#
+# faster-whisper's voice-activity filter needs onnxruntime, which has no
+# build for Python 3.15 yet; Athena doesn't use that filter, so install
+# faster-whisper without its dependencies, then the ones it needs:
+#
+#   pip install -r requirements-voice.txt
+#   pip install --no-deps faster-whisper==1.2.1
+#
+# The Whisper model (about 0.5 GB for "small") downloads on first use.
+ctranslate2>=4,<5
+tokenizers
+huggingface_hub
+numpy
+av
+pyyaml

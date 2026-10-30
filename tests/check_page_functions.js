@@ -84,6 +84,7 @@ const STUBS = `
   const rows = [];
   function addRow(text, who, opts) { rows.push({ text, who, opts }); }
   function beep() {}
+  function speak(text) {}
   function fmtDuration(s) { return s.toFixed(1) + "s"; }
 `;
 

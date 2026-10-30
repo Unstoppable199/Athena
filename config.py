@@ -64,6 +64,12 @@ EMBED_MODEL = os.environ.get("ATHENA_EMBED_MODEL", "nomic-embed-text")
 # is selected: it reads images, and the search needs no large model.
 FIND_MODEL = os.environ.get("ATHENA_FIND_MODEL", FAST_VISION_MODEL)
 
+# Speech to text for the chat's microphone (services/speech.py), run
+# locally with faster-whisper. "small" is accurate enough for questions;
+# "base" is faster, "medium" more accurate. The CPU keeps the GPU free.
+WHISPER_MODEL = os.environ.get("ATHENA_WHISPER_MODEL", "small")
+WHISPER_DEVICE = os.environ.get("ATHENA_WHISPER_DEVICE", "cpu")
+
 # Ultra mode: a mid-size Ollama model gathers evidence with tools, then a
 # very large GGUF model served by llama.cpp writes the answer. The large
 # model is far bigger than RAM, so llama.cpp memory-maps it and pages

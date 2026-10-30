@@ -40,6 +40,156 @@
   });
 
   /* ---------------------------------------------------------------
+     Voice.
+
+     Reading answers aloud uses Windows' own voices through the
+     browser, offline: only voices marked as local are used, never a
+     network one. Speaking a question records the microphone here,
+     sends plain 16 kHz audio to /transcribe (local Whisper on this
+     computer) and sends the text like a typed message.
+     --------------------------------------------------------------- */
+
+  const speakToggle = document.getElementById("speak-toggle");
+  const micBtn = document.getElementById("mic");
+  let speakOn = localStorage.getItem("athena-speak") === "on";
+
+  function localVoice() {
+    const voices = (window.speechSynthesis && speechSynthesis.getVoices()) || [];
+    const local = voices.filter((v) => v.localService);
+    for (const lang of ["en-IN", "en-GB", "en-US"]) {
+      const match = local.find((v) => v.lang.replace("_", "-").toLowerCase() === lang.toLowerCase());
+      if (match) return match;
+    }
+    return local.find((v) => /^en/i.test(v.lang)) || local[0] || null;
+  }
+
+  function syncSpeakButton() {
+    speakToggle.classList.toggle("off", !speakOn);
+    speakToggle.title = speakOn ? "Read answers aloud: on" : "Read answers aloud: off";
+    speakToggle.setAttribute("aria-pressed", String(speakOn));
+  }
+
+  function stopSpeaking() {
+    if (window.speechSynthesis) speechSynthesis.cancel();
+  }
+
+  function speak(text) {
+    if (!speakOn || !window.speechSynthesis || !text) return;
+    const voice = localVoice();
+    if (!voice) return;   /* no offline voice: stay silent rather than use a network one */
+    stopSpeaking();
+    const utterance = new SpeechSynthesisUtterance(text.slice(0, 4000));
+    utterance.voice = voice;
+    utterance.lang = voice.lang;
+    speechSynthesis.speak(utterance);
+  }
+
+  if (!window.speechSynthesis) {
+    speakToggle.hidden = true;
+  } else {
+    syncSpeakButton();
+    speakToggle.addEventListener("click", () => {
+      speakOn = !speakOn;
+      localStorage.setItem("athena-speak", speakOn ? "on" : "off");
+      syncSpeakButton();
+      if (!speakOn) stopSpeaking();
+    });
+  }
+
+  let recorder = null;
+
+  async function startRecording() {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    const context = new AudioContext();
+    const source = context.createMediaStreamSource(stream);
+    const processor = context.createScriptProcessor(4096, 1, 1);
+    const chunks = [];
+    processor.onaudioprocess = (e) => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    source.connect(processor);
+    processor.connect(context.destination);
+    recorder = { stream, context, source, processor, chunks, rate: context.sampleRate };
+  }
+
+  /* Down to 16 kHz mono 16-bit, the form Whisper wants, as base64. */
+  function encodeRecording(rec) {
+    const total = rec.chunks.reduce((n, c) => n + c.length, 0);
+    const input = new Float32Array(total);
+    let offset = 0;
+    for (const c of rec.chunks) { input.set(c, offset); offset += c.length; }
+    const ratio = rec.rate / 16000;
+    const length = Math.floor(input.length / ratio);
+    const pcm = new Int16Array(length);
+    for (let i = 0; i < length; i++) {
+      const start = Math.floor(i * ratio), end = Math.min(input.length, Math.floor((i + 1) * ratio));
+      let sum = 0;
+      for (let j = start; j < end; j++) sum += input[j];
+      const v = Math.max(-1, Math.min(1, sum / Math.max(1, end - start)));
+      pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+    }
+    const bytes = new Uint8Array(pcm.buffer);
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(binary);
+  }
+
+  async function stopRecording() {
+    const rec = recorder;
+    recorder = null;
+    rec.processor.disconnect();
+    rec.source.disconnect();
+    rec.stream.getTracks().forEach((t) => t.stop());
+    await rec.context.close();
+    return encodeRecording(rec);
+  }
+
+  function setMic(state) {
+    micBtn.classList.toggle("recording", state === "recording");
+    micBtn.classList.toggle("working", state === "working");
+    micBtn.title = state === "recording" ? "Stop and send"
+      : state === "working" ? "Working out what you said..." : "Speak your message";
+    micBtn.setAttribute("aria-label", micBtn.title);
+  }
+
+  micBtn.addEventListener("click", async () => {
+    if (micBtn.classList.contains("working")) return;
+    if (!recorder) {
+      if (answering || switchingMode) return;
+      stopSpeaking();
+      try {
+        await startRecording();
+        setMic("recording");
+      } catch (err) {
+        alert("Athena couldn't use the microphone. Allow microphone access for this page and try again.");
+      }
+      return;
+    }
+    setMic("working");
+    try {
+      const audio = await stopRecording();
+      const res = await fetch("/transcribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ audio }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        alert(data.error || "Couldn't make out the recording.");
+      } else if (data.text) {
+        input.value = data.text;
+        send();
+      }
+    } catch (err) {
+      alert("Couldn't reach Athena to transcribe the recording.");
+    } finally {
+      setMic("idle");
+    }
+  });
+
+  fetch("/voice").then((r) => r.json()).then((d) => {
+    micBtn.hidden = !(d.available && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  }).catch(() => { micBtn.hidden = true; });
+
+  /* ---------------------------------------------------------------
      Mode picker.
 
      Switching modes swaps the loaded model, which takes time - only
@@ -2619,7 +2769,10 @@
 
     /* No chime for stopped or failed work - the sound means "your answer is
        ready", and neither outcome produced one. */
-    if (!data.stopped && !data.error) beep();
+    if (!data.stopped && !data.error) {
+      beep();
+      speak(data.response);
+    }
   }
 
   /* Ask the last question again and forget the first answer.

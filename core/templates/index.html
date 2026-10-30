@@ -207,7 +207,21 @@
   }
 
   .icon-btn:hover { color: var(--text); border-color: var(--accent); }
-  .icon-btn.off { opacity: 0.45; }   /* faded look when sound is muted */
+  .icon-btn.off { opacity: 0.45; }
+
+  /* The microphone, left of Send: round like it, quieter until recording. */
+  #mic {
+    width: 48px; height: 48px; flex-shrink: 0; margin-bottom: 5px;
+    border-radius: 50%; border: 1px solid var(--border);
+    background: var(--panel-raised); color: var(--muted);
+    display: flex; align-items: center; justify-content: center; cursor: pointer;
+  }
+  #mic[hidden] { display: none; }
+  #mic svg { width: 22px; height: 22px; }
+  #mic:hover { color: var(--text); border-color: var(--accent); }
+  #mic.recording { background: #d03b3b; border-color: #d03b3b; color: #fff; animation: mic-pulse 1.2s ease-in-out infinite; }
+  #mic.working { opacity: 0.6; cursor: wait; }
+  @keyframes mic-pulse { 50% { box-shadow: 0 0 0 8px rgba(208, 59, 59, 0.25); } }   /* faded look when sound is muted */
 
   /* A header button with a word on it, for the two actions worth
      naming: New chat and History. Pill-shaped rather than round, so
@@ -1962,6 +1976,16 @@
       </div>
     </div>
 
+    <button class="icon-btn off" id="speak-toggle" type="button"
+            aria-label="Read answers aloud" title="Read answers aloud: off">
+      <svg viewBox="0 0 24 24" aria-hidden="true" width="22" height="22">
+        <path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="none" stroke="currentColor"
+              stroke-width="2" stroke-linejoin="round"/>
+        <path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11" fill="none"
+              stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+    </button>
+
     <button class="icon-btn" id="sound-toggle" type="button"
             aria-label="Toggle the completion sound"
             title="Toggle the completion sound">&#9834;</button>
@@ -2283,6 +2307,16 @@
              Both icons are drawn as SVG rather than typed as
              characters, because a text arrow is a different shape in
              every font and sits slightly off-centre. -->
+        <!-- Speak instead of typing: click to start, click again to
+             stop. Transcribed on this computer (local Whisper), then
+             sent like a typed message. Hidden if voice isn't installed. -->
+        <button id="mic" type="button" title="Speak your message" aria-label="Speak your message" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="9" y="3" width="6" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="2"/>
+            <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" fill="none" stroke="currentColor"
+                  stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </button>
         <button id="send" type="button" title="Send" aria-label="Send">
           <svg class="icon-send" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M12 20V5M12 5l-6.5 6.5M12 5l6.5 6.5"
