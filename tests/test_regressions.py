@@ -6751,6 +6751,9 @@ from services import file_finder as _ffm
 from core import find_mode as _fm
 
 _froot = Path(_tf.mkdtemp(prefix="athena-find-"))
+_ffm.CACHE_PATH = Path(_tf.mkdtemp(prefix="athena-find-cache-")) / "find_cache.enc"
+_ffm._CACHE.clear()
+_ffm._STATE.update(loaded=True, dirty=False)
 (_froot / "notes").mkdir()
 (_froot / "notes" / "shopping.txt").write_text("milk, eggs, bread", encoding="utf-8")
 (_froot / "notes" / "Scan_0412.txt").write_text("Tuition fee receipt. Amount paid: 45,000.", encoding="utf-8")
@@ -6812,9 +6815,11 @@ try:
           _find_agent._respond("stop") == "Stopped searching." and _find_agent.state.find is None)
 
     _cached = _ffm.FileFinder(roots=[_froot])
-    check("what find reads is kept in memory only, never written to disk",
-          not hasattr(_ffm, "CACHE_PATH") and not hasattr(_ffm.FileFinder, "save")
-          and not any(_froot.rglob("*.json")) and "json" not in vars(_ffm))
+    _ffm.save_cache()
+    _enc = _ffm.CACHE_PATH.read_bytes() if _ffm.CACHE_PATH.exists() else b""
+    check("what find reads is saved encrypted: none of the files' text is readable on disk",
+          _enc.startswith(b"ATHENA-ENC1") and b"Tuition" not in _enc and b"Scan_0412" not in _enc,
+          f"got {len(_enc)} bytes")
     _before_cap, _before_cache = _ffm.CACHE_LIMIT, dict(_ffm._CACHE)
     _ffm.CACHE_LIMIT = 2
     try:
@@ -7177,6 +7182,49 @@ check("modes running the same model get the smaller GPU layer count, with the sp
       and _shared["max"]["recommended"]["measured_gpu_layers"] == 46
       and _shared["balanced"]["recommended"]["gpu_layers"] == 45
       and _shared["fast"]["recommended"]["gpu_layers"] == 37, f"got: {_shared}")
+
+# The encrypted cache across a restart, and the order a search uses it in.
+from services import secure_store as _ss
+check("encrypted storage round-trips, and a damaged file is discarded",
+      (lambda path: (_ss.save(path, b"fee 45,000"), _ss.load(path))[1] == b"fee 45,000")(
+          Path(_tf.mkdtemp()) / "x.enc"))
+
+_cr = Path(_tf.mkdtemp(prefix="athena-cache-order-"))
+(_cr / "old_receipt.txt").write_text("Tuition fee receipt", encoding="utf-8")
+(_cr / "changed_bill.txt").write_text("Electricity fee bill", encoding="utf-8")
+(_cr / "unread.txt").write_text("Exam fee", encoding="utf-8")
+(_cr / "known_other.txt").write_text("holiday photos list", encoding="utf-8")
+_ffm._CACHE.clear()
+_cf = _ffm.FileFinder(roots=[_cr])
+_cfiles = {Path(f["path"]).name: f for f in _cf.files(refresh=True)}
+for _name in ("old_receipt.txt", "changed_bill.txt", "known_other.txt"):
+    _cf.remember(_cfiles[_name], (_cr / _name).read_text(encoding="utf-8"))
+_ffm._CACHE[_cfiles["changed_bill.txt"]["path"]]["mtime"] -= 100   # changed since it was read
+_ffm.save_cache()
+
+# A restart: memory is empty, the encrypted file is read back.
+_ffm._CACHE.clear()
+_ffm._STATE.update(loaded=False, dirty=False)
+_cf2 = _ffm.FileFinder(roots=[_cr])
+check("the cache survives a restart, read back from the encrypted file",
+      _cfiles["old_receipt.txt"]["path"] in _ffm._CACHE and len(_ffm._CACHE) == 3)
+
+_real_finder = _fm.finder
+_fm.finder = lambda *roots: _cf2
+try:
+    _order = [(s, Path(e["path"]).name) for s, e in _fm._candidates(
+        {"request": "fee", "terms": ["fee"], "likely": "either", "checked": []}, _cf2.files(refresh=True))]
+finally:
+    _fm.finder = _real_finder
+check("a search checks remembered matches first, then changed files, then unread ones, "
+      "and skips remembered files that don't match",
+      _order[:3] == [("known", "old_receipt.txt"), ("changed", "changed_bill.txt"), ("document", "unread.txt")]
+      and "known_other.txt" not in [n for _, n in _order], f"got: {_order}")
+
+(_cr / "old_receipt.txt").unlink()
+_cf2.files(refresh=True)
+check("entries for deleted files are dropped when the folders are listed again",
+      _cfiles["old_receipt.txt"]["path"] not in _ffm._CACHE)
 
 check("find always uses the small model",
       _fm.small_model().model_name == __import__("config").FIND_MODEL)

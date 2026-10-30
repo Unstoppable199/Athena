@@ -173,17 +173,25 @@ def check(request: str, entry: dict, text: str, terms) -> tuple:
 def _candidates(search: dict, files: list):
     """Files to check, in order, as (stage, entry):
 
+    0. "known": files already read, unchanged since, whose name or
+       remembered text matches - checked straight from memory;
+    0b. "changed": files that matched when read but have changed since -
+       read again, then checked;
+    then the files never read (and changed ones that didn't match):
     1. files (not images) whose names match,
     2. documents whose names don't, by what is inside them,
     3. images whose names match,
     4. images whose names don't.
 
-    Images come last because each takes a few seconds to read.
+    Files read before, unchanged, and not matching are skipped: their
+    answer is already known. Images come last among unread files
+    because each takes a few seconds to read.
     """
 
     terms = search["terms"]
     done = set(search["checked"])
     fresh = [f for f in files if f["path"] not in done]
+    cache = finder(search.get("roots"))
 
     # A name match is a search word in the file's own name. A folder
     # name alone ("Payments", "Data") is not enough; it only moves its
@@ -201,14 +209,27 @@ def _candidates(search: dict, files: list):
 
     by_name = lambda f: (-own_hits(f), -_ff.name_score(f, terms), -f["mtime"])
 
-    files_named = sorted((f for f in fresh if f["kind"] != "image" and name_matches(f)), key=by_name)
-    documents = sorted((f for f in fresh if f["kind"] == "document" and not name_matches(f)),
+    known, changed, unread = [], [], []
+    for f in fresh:
+        state = cache.cache_state(f)
+        matched_before = name_matches(f) or bool(_ff.term_hits(cache.remembered_text(f), terms))
+        if state == "current":
+            if matched_before:
+                known.append(f)
+        elif state == "changed" and matched_before:
+            changed.append(f)
+        else:
+            unread.append(f)
+
+    files_named = sorted((f for f in unread if f["kind"] != "image" and name_matches(f)), key=by_name)
+    documents = sorted((f for f in unread if f["kind"] == "document" and not name_matches(f)),
                        key=lambda f: _ff.document_priority(f, terms))
-    images_named = sorted((f for f in fresh if f["kind"] == "image" and name_matches(f)), key=by_name)
-    images = sorted((f for f in fresh if f["kind"] == "image" and not name_matches(f)),
+    images_named = sorted((f for f in unread if f["kind"] == "image" and name_matches(f)), key=by_name)
+    images = sorted((f for f in unread if f["kind"] == "image" and not name_matches(f)),
                     key=lambda f: _ff.image_priority(f, terms))
 
-    for stage, entries in (("name", files_named), ("document", documents),
+    for stage, entries in (("known", sorted(known, key=by_name)), ("changed", sorted(changed, key=by_name)),
+                           ("name", files_named), ("document", documents),
                            ("image-name", images_named), ("image", images)):
         for entry in entries:
             yield stage, entry
@@ -243,19 +264,21 @@ def next_match(search: dict):
             {"name": "Checking files whose names match",
              "document": "Reading your documents",
              "image-name": "Reading images whose names match",
+             "known": "Checking files it has read before",
+             "changed": "Re-reading files that have changed",
              "image": "Reading your images"}[stage] + f" · {len(search['checked'])} checked",
             "plan",
         )
 
         search["checked"].append(entry["path"])
-        counted = "image" if stage == "image-name" else stage
+        counted = {"image-name": "image", "changed": "known"}.get(stage, stage)
         search["counts"][counted] = search["counts"].get(counted, 0) + 1
         text = _contents(entry)
 
         # Content stages only ask the model about files whose text
         # mentions a search word: reading is the cost there, and a
         # check per unrelated file would double it.
-        if stage not in ("name", "image-name") and not _ff.term_hits(text, terms):
+        if stage not in ("name", "image-name", "known", "changed") and not _ff.term_hits(text, terms):
             continue
 
         checks += 1
@@ -291,6 +314,8 @@ def _progress_text(search: dict) -> str:
         parts.append(f"{counts['document']} documents")
     if counts.get("image"):
         parts.append(f"{counts['image']} images")
+    if counts.get("known"):
+        parts.insert(0, f"{counts['known']} it had read before")
     so_far = ", ".join(parts) or "nothing yet"
     return (f"No match yet. I've checked {so_far}. Say keep looking to carry on "
             "(images take a few seconds each), or stop.")
@@ -330,6 +355,7 @@ def snippet(entry: dict, terms) -> str:
 def _search_turn(agent, message: str) -> str:
     search = agent.state.find
     entry, reason = next_match(search)
+    _ff.save_cache()
 
     if entry:
         search["offered"] = entry["path"]
@@ -448,6 +474,7 @@ def collect(agent, request: str, limit: int = COLLECT_LIMIT) -> list:
         if entry["kind"] != "other":
             found.append(entry["path"])
 
+    _ff.save_cache()
     print(f"[FILES] collected {len(found)} matching file(s) for {request!r}")
     return found
 
@@ -555,6 +582,7 @@ def _find_all_turn(agent, message: str) -> str:
             items.append(_listed(entry, reason, search["terms"]))
 
     search["listed"] = [item["path"] for item in items]
+    _ff.save_cache()
     return _reply(agent, message, _list_text(search, items),
                   {"type": "list", "items": items, "done": bool(search["exhausted"])})
 

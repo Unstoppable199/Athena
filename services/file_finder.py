@@ -4,17 +4,19 @@ Finding one file among everything in the user's own folders.
 "Find the file with my fees data" names no file. The document might be
 called fees.pdf, or Scan_20241203.pdf with "Tuition fee" inside it, or
 it might be a photo of a receipt. So the search goes from cheap to
-expensive, and remembers what it read while Athena is running:
+expensive, and remembers what it read:
 
 1. names and folders, for every file under the roots: free;
-2. the text inside documents: read once per session;
+2. the text inside documents: read once, then remembered;
 3. images, read by a small vision model: the slowest step, so the
-   likeliest images go first and each image is read once per session.
+   likeliest images go first and each image is read once.
 
-What a file says is kept in memory only, never written to disk: a copy
-of what receipts and ID documents say, sitting in a file, would be the
-most sensitive thing Athena stores. It is cleared when Athena closes,
-and capped at CACHE_LIMIT files.
+What a file says is remembered across restarts, in one file that is
+encrypted with the user's Windows login (services/secure_store.py), so
+it is unreadable outside Athena and this account. An entry is only
+trusted while the file's size and modified time are unchanged; a
+changed file is read again. Entries for deleted files are dropped when
+the folders are listed again. At most CACHE_LIMIT files are remembered.
 
 The roots are fixed: Documents, Desktop, Downloads, Pictures and
 OneDrive. Secrets (.env, keys, the folders that hold them) are never
@@ -24,11 +26,14 @@ This module only finds and reads. Which candidate is offered, and the
 conversation around it, live in core/find_mode.py.
 """
 
+import json
 import os
 import re
 import time
 from pathlib import Path
 
+from config import WORKSPACE_DIR
+from services import secure_store
 from services.filesystem import FilesystemService
 
 
@@ -39,10 +44,42 @@ IMAGES = {".jpg", ".jpeg", ".png", ".webp"}
 # Files whose text is remembered at once; the oldest are forgotten first.
 CACHE_LIMIT = 5000
 
-# path -> {mtime, size, text}, in memory only, shared by every search in
-# this session (a new folder choice starts a new file list, not a new
-# cache). Ordered oldest first, so the cap drops the oldest.
+# path -> {mtime, size, text}, shared by every search (a new folder
+# choice starts a new file list, not a new cache). Ordered oldest first,
+# so the cap drops the oldest. Loaded from CACHE_PATH on first use.
 _CACHE = {}
+_STATE = {"loaded": False, "dirty": False}
+
+# Encrypted; see services/secure_store.py.
+CACHE_PATH = WORKSPACE_DIR / "find_cache.enc"
+
+
+def _load_cache():
+    if _STATE["loaded"]:
+        return
+    _STATE["loaded"] = True
+    data = secure_store.load(CACHE_PATH)
+    if not data:
+        return
+    try:
+        stored = json.loads(data.decode("utf-8"))
+        if isinstance(stored, dict):
+            for path, entry in stored.items():
+                _CACHE.setdefault(path, entry)
+    except (ValueError, UnicodeDecodeError) as error:
+        print(f"[FIND] cache unreadable, starting fresh: {error}")
+
+
+def save_cache():
+    """Write the cache, encrypted, if anything changed since the last save."""
+
+    if not _STATE["dirty"]:
+        return
+    try:
+        if secure_store.save(CACHE_PATH, json.dumps(_CACHE).encode("utf-8")):
+            _STATE["dirty"] = False
+    except OSError as error:
+        print(f"[FIND] could not save the cache: {error}")
 
 # Characters of a document's or image's text kept for matching. Enough
 # for a receipt, a form or the first pages of a report, which is where a
@@ -119,27 +156,55 @@ class FileFinder:
         self.filesystem = filesystem or FilesystemService()
         self._files = None
         self._listed_at = 0.0
+        _load_cache()
         self._cache = _CACHE
 
     # ------------------------------------------------------------
-    # The cache: path -> {mtime, size, text}, in memory only
+    # The cache: path -> {mtime, size, text}
     # ------------------------------------------------------------
+
+    def cache_state(self, entry: dict):
+        """"current" if read since it last changed, "changed" if read
+        before a change, None if never read."""
+
+        known = self._cache.get(entry["path"])
+        if not known:
+            return None
+        if known.get("mtime") == entry["mtime"] and known.get("size") == entry["size"]:
+            return "current"
+        return "changed"
 
     def cached_text(self, entry: dict):
         """What a file says, if it was read since it last changed."""
 
-        known = self._cache.get(entry["path"])
-        if known and known.get("mtime") == entry["mtime"] and known.get("size") == entry["size"]:
-            return known.get("text")
+        if self.cache_state(entry) == "current":
+            return self._cache[entry["path"]].get("text")
         return None
+
+    def remembered_text(self, entry: dict) -> str:
+        """What a file said when last read, even if it has changed since."""
+
+        return (self._cache.get(entry["path"]) or {}).get("text") or ""
 
     def remember(self, entry: dict, text: str):
         self._cache.pop(entry["path"], None)
         self._cache[entry["path"]] = {
             "mtime": entry["mtime"], "size": entry["size"], "text": (text or "")[:TEXT_CHARS],
         }
+        _STATE["dirty"] = True
         while len(self._cache) > CACHE_LIMIT:
             self._cache.pop(next(iter(self._cache)))
+
+    def forget_missing(self, listed: set):
+        """Drop entries for files under these roots that no longer exist."""
+
+        tops = [str(r).lower().rstrip("\\/") for r in self.roots]
+        for path in list(self._cache):
+            low = path.lower()
+            if path not in listed and any(low.startswith(top + os.sep.lower()) or low.startswith(top + "/")
+                                          for top in tops):
+                self._cache.pop(path, None)
+                _STATE["dirty"] = True
 
     # ------------------------------------------------------------
     # Listing
@@ -190,6 +255,8 @@ class FileFinder:
                     break
 
         print(f"[FIND] listed {len(found)} files in {time.time() - started:.1f}s")
+        if len(found) < MAX_FILES and time.time() - started <= LIST_SECONDS:
+            self.forget_missing({f["path"] for f in found})
         self._files = found
         self._listed_at = time.time()
         return found
