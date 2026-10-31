@@ -5579,6 +5579,25 @@ try:
           _redo["stopped"] and [m["content"] for m in _webapp.agent.state.messages] == ["Q1", "A1"],
           f"got: {_redo} {_webapp.agent.state.messages}")
 
+    _edit_stopped = _wc.post("/edit", json={"message": "Q1 edited"}).json()
+    check("a stopped edit keeps the exchange it was replacing",
+          _edit_stopped["stopped"] and [m["content"] for m in _webapp.agent.state.messages] == ["Q1", "A1"])
+
+    class _EditAgent(_RetryAgent):
+        def respond(self, message, image_path=None):
+            self.state.messages += [{"role": "user", "content": message},
+                                    {"role": "assistant", "content": "A for " + message}]
+            return "A for " + message
+
+    _webapp.agent = _EditAgent()
+    _edited = _wc.post("/edit", json={"message": "what is the time"}).json()
+    check("editing the last message answers the new one and drops the old question and answer",
+          _edited["response"] == "A for what is the time"
+          and [m["content"] for m in _webapp.agent.state.messages] == ["what is the time", "A for what is the time"],
+          f"got: {_webapp.agent.state.messages}")
+    check("an empty edit is refused", _wc.post("/edit", json={"message": "  "}).json()["error"] is True)
+    _webapp.agent = _RetryAgent()
+
     check("requests addressed to another host name are refused (DNS rebinding)",
           _TestClient(_webapp.app, base_url="http://evil.example:8000").get("/modes").status_code == 400)
     check("state-changing requests from another website are refused",
@@ -7252,6 +7271,47 @@ check("entries for deleted files are dropped when the folders are listed again",
 check("the chat has a microphone and can read answers aloud with local voices only",
       'id="mic"' in _page and 'id="speak-toggle"' in _page and '"/transcribe"' in _js
       and "v.localService" in _js and "speak(data.response)" in _js)
+
+# Chat that says it has no access to something a tool provides is rerouted.
+from core.agent import _chat_lacks_a_tool
+check("a chat reply that lacks the clock, weather or web is recognised; ordinary replies are not",
+      _chat_lacks_a_tool("Do you mean the time right now? I don't have access to the current time.")
+      and _chat_lacks_a_tool("I can't browse the internet, so I can't check today's news.")
+      and _chat_lacks_a_tool("I don't have real-time weather data.")
+      and not _chat_lacks_a_tool("The capital of Australia is Canberra.")
+      and not _chat_lacks_a_tool("I don't know which film you mean - could you give the title?"))
+
+
+class _NoClockModel:
+    def chat(self, state, message, system_prompt=None, images=None, num_predict=None):
+        reply = "Do you mean the time right now? I don't have access to the current time."
+        state.messages += [{"role": "user", "content": message}, {"role": "assistant", "content": reply}]
+        return reply
+
+    def complete(self, system, message, schema=None, num_predict=None, think=False):
+        return _json.dumps({"evidence": ["S1"], "answer": "It is 14:05 on Friday."})
+
+
+_clock_exec = FakeExecutor({"success": True, "data": {
+    "time": "14:05", "date": "2026-10-31", "day_of_week": "Friday", "timezone": "Asia/Kolkata"}})
+_clock = build_agent(FakePlanner([{"type": "system.datetime", "args": {}}]), _clock_exec, _NoClockModel(),
+                     route="chat")
+_clock_answer = _clock._respond("time")
+check("when chat says it can't, the question goes to the tools instead",
+      _clock_exec.calls and _clock_exec.calls[0]["type"] == "system.datetime"
+      and "don't have access" not in _clock_answer
+      and not any("don't have access" in m["content"] for m in _clock.state.messages),
+      f"got: {_clock_answer!r}")
+
+_clock_w = build_agent(FakePlanner([{"type": "system.datetime", "args": {}}]), FakeExecutor({"success": True}),
+                       _NoClockModel(), route="chat")
+_clock_w.turn_focus = "writing"
+_clock_w._respond("write a line about time")
+check("in the Writing focus chat is left as chat", not _clock_w.executor.calls)
+
+check("voice shows the words for checking instead of sending, and the last message can be edited",
+      "input.value = data.text;\n        input.focus();" in _js and '"/edit"' in _js
+      and "startEditingLast" in _js and "edit-last" in _js)
 
 check("find always uses the small model",
       _fm.small_model().model_name == __import__("config").FIND_MODEL)

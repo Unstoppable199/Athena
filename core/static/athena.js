@@ -10,6 +10,10 @@
      said since. Declared here because addRow() and clearConversation()
      both touch it and neither owns it. */
   let lastAthenaRow = null;
+  /* The newest question on screen, and whether the box holds an edit
+     of it: sending then replaces that question and its answer. */
+  let lastUserRow = null;
+  let editingLast = false;
 
   const input = document.getElementById("input");
   const sendBtn = document.getElementById("send");
@@ -145,7 +149,7 @@
   function setMic(state) {
     micBtn.classList.toggle("recording", state === "recording");
     micBtn.classList.toggle("working", state === "working");
-    micBtn.title = state === "recording" ? "Stop and send"
+    micBtn.title = state === "recording" ? "Stop recording"
       : state === "working" ? "Working out what you said..." : "Speak your message";
     micBtn.setAttribute("aria-label", micBtn.title);
   }
@@ -175,8 +179,12 @@
       if (!data.ok) {
         alert(data.error || "Couldn't make out the recording.");
       } else if (data.text) {
+        /* Shown for checking, not sent: fix any misheard word, then
+           press Enter. */
         input.value = data.text;
-        send();
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+        input.dispatchEvent(new Event("input"));
       }
     } catch (err) {
       alert("Couldn't reach Athena to transcribe the recording.");
@@ -2067,6 +2075,14 @@
         again.textContent = "redo";
         again.addEventListener("click", redo);
         meta.appendChild(again);
+
+        const change = document.createElement("button");
+        change.className = "redo edit-last";
+        change.type = "button";
+        change.title = "Edit your message and answer it again";
+        change.textContent = "edit";
+        change.addEventListener("click", startEditingLast);
+        meta.appendChild(change);
       }
 
       row.appendChild(meta);
@@ -2080,14 +2096,42 @@
        different and much bigger promise than "try that again". */
     if (who === "athena") {
       if (lastAthenaRow) {
-        const old = lastAthenaRow.querySelector(".redo");
-        if (old) old.remove();
+        lastAthenaRow.querySelectorAll(".redo").forEach((b) => b.remove());
       }
       lastAthenaRow = row;
     }
+    if (who === "user") lastUserRow = row;
 
     scrollToBottom();
   }
+
+  /* "edit": the last question goes back into the box. Sending then
+     replaces it - the server drops the old question and answer from
+     the conversation (/edit), so the model never sees the old one. */
+  function startEditingLast() {
+    if (answering || switchingMode || !lastUserRow) return;
+    const bubble = lastUserRow.querySelector(".bubble");
+    input.value = bubble ? bubble.textContent : "";
+    editingLast = true;
+    input.classList.add("editing");
+    input.placeholder = "Edit your message - Enter to answer again, Esc to cancel";
+    input.focus();
+    input.dispatchEvent(new Event("input"));
+  }
+
+  function stopEditingLast() {
+    editingLast = false;
+    input.classList.remove("editing");
+    input.placeholder = "Talk to Athena...";
+  }
+
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && editingLast) {
+      e.preventDefault();
+      input.value = "";
+      stopEditingLast();
+    }
+  });
 
   /* Takes a row off screen and out of the minimap together, so the
      two cannot end up disagreeing about what the conversation is. */
@@ -2845,6 +2889,13 @@
       ? pendingImageEl.src
       : null;
 
+    const replacing = editingLast && text && !pendingImageBase64;
+    stopEditingLast();
+    if (replacing) {
+      if (lastAthenaRow) { removeRow(lastAthenaRow); lastAthenaRow = null; }
+      if (lastUserRow) { removeRow(lastUserRow); lastUserRow = null; }
+    }
+
     addRow(text || "(image)", "user", { imageDataUrl });
 
     input.value = "";
@@ -2863,7 +2914,7 @@
     inFlight = new AbortController();
 
     try {
-      const res = await fetch("/chat", {
+      const res = await fetch(replacing ? "/edit" : "/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),

@@ -1392,6 +1392,44 @@ def retry(background_tasks: BackgroundTasks):
         _TURN.release()
 
 
+class EditRequest(BaseModel):
+    message: str
+
+
+@app.post("/edit", response_model=ChatResponse)
+def edit_last(request: EditRequest, background_tasks: BackgroundTasks):
+    """Replace the last question with an edited one and answer that.
+
+    Like /retry, the old question and its answer are taken out of the
+    conversation entirely, so the model never sees the version the user
+    corrected. If the new answer is stopped or fails, the conversation
+    is put back as it was.
+    """
+
+    text = (request.message or "").strip()
+    if not text:
+        return ChatResponse(response="The edited message is empty.", error=True)
+
+    if not _acquire_turn():
+        return _busy_reply("edit that")
+
+    try:
+        saved = copy.deepcopy(getattr(agent, "state", None))
+
+        if not agent.take_back_last_turn():
+            return ChatResponse(response="There's nothing to edit yet.", error=True)
+
+        reply = _answer(ChatRequest(message=text), background_tasks)
+
+        if (reply.stopped or reply.error) and saved is not None:
+            agent.state = saved
+
+        return reply
+
+    finally:
+        _TURN.release()
+
+
 def _answer(
     request: ChatRequest,
     background_tasks: BackgroundTasks | None = None,

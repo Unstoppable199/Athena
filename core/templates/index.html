@@ -217,6 +217,8 @@
     display: flex; align-items: center; justify-content: center; cursor: pointer;
   }
   #mic[hidden] { display: none; }
+  /* The box while it holds an edit of the last message. */
+  #input.editing { box-shadow: inset 3px 0 0 var(--accent); }
   #mic svg { width: 22px; height: 22px; }
   #mic:hover { color: var(--text); border-color: var(--accent); }
   #mic.recording { background: #d03b3b; border-color: #d03b3b; color: #fff; animation: mic-pulse 1.2s ease-in-out infinite; }

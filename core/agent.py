@@ -2497,6 +2497,32 @@ def _honest_action_reply(verb: str, message: str) -> str:
     )
 
 
+# A chat reply saying it cannot see something live or local...
+_NO_ACCESS = re.compile(
+    r"\b(?:i\s+(?:don't|do not|can't|cannot|am unable to|'m unable to|am not able to)\s+"
+    r"(?:have\s+)?(?:access|real[- ]?time|browse|check|look (?:it )?up|see|know|tell|get|retrieve|provide)"
+    r"|(?:don't|do not)\s+have\s+(?:access|the ability|real[- ]?time|live|current|up[- ]to[- ]date)"
+    r"|(?:no|without)\s+(?:access|internet|real[- ]?time|live data)"
+    r"|unable to (?:access|browse|check|look up|retrieve)"
+    r"|as an ai,? i (?:can't|cannot|don't|do not))",
+    re.IGNORECASE,
+)
+# ...about something one of Athena's tools provides.
+_TOOL_SUBJECT = re.compile(
+    r"\b(?:time|date|day|today|clock|timezone|weather|temperature|forecast|rain|"
+    r"stock|share price|price|exchange rate|currency|news|latest|current|live|"
+    r"internet|web|online|search|file|folder|document|computer)\b",
+    re.IGNORECASE,
+)
+
+
+def _chat_lacks_a_tool(answer: str) -> bool:
+    """Whether a chat reply declined for want of something Athena's
+    tools can do - the clock, weather, prices, the web, local files."""
+
+    return bool(_NO_ACCESS.search(answer or "") and _TOOL_SUBJECT.search(answer or ""))
+
+
 def _avoidable_typo_clarification(message: str, answer: str) -> bool:
     """Whether a typo-tolerant retry is cheaper than failing needlessly.
 
@@ -4620,7 +4646,18 @@ Return only the answer.""",
                 except Exception as error:
                     print(f"[CHAT REPAIR] retry failed: {error}")
 
-            if _avoidable_typo_clarification(message, answer):
+            # Chat said it can't do something a tool can: "I don't have
+            # access to the current time" after "what is the ten." /
+            # "time". Athena does have the clock, the weather, prices,
+            # the web and the user's files, so the draft is dropped and
+            # the question goes to the planner, which picks the tool.
+            # Not in Writing, where the user asked for no lookups.
+            lacks_tool = (
+                getattr(self, "turn_focus", None) != "writing"
+                and _chat_lacks_a_tool(answer)
+            )
+
+            if _avoidable_typo_clarification(message, answer) or lacks_tool:
                 # The fresh retry still could not answer a fully formed
                 # typo-heavy factual question. Remove the unhelpful
                 # draft that chat() appended and continue through the
@@ -4631,7 +4668,8 @@ Return only the answer.""",
                 self.state.last_capabilities = []
                 self.state.last_capability_steps = []
                 route = "capability"
-                print("[CHAT REPAIR] unresolved typo -> capability lookup")
+                print("[CHAT REPAIR] " + ("chat had no tool for it" if lacks_tool else "unresolved typo")
+                      + " -> capability lookup")
 
             else:
                 # The reply is capped in the history for the same reason
