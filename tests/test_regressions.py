@@ -7313,6 +7313,23 @@ check("voice shows the words for checking instead of sending, and the last messa
       "input.value = data.text;\n        input.focus();" in _js and '"/edit"' in _js
       and "startEditingLast" in _js and "edit-last" in _js)
 
+_real = (_fm.finder, _fm.search_terms, _fm.check, _fm.read_image, _fm.MAX_CHECKS_PER_TURN)
+_fm.finder = lambda *roots: _all_finder
+_fm.search_terms = lambda request: (["e"], "document")
+_fm.check = lambda request, entry, text, terms: (entry["name"] == "notes.txt", "the shopping list")
+_fm.read_image = lambda path: ""
+_fm.MAX_CHECKS_PER_TURN = 1
+try:
+    _keep = build_agent(FakePlanner([]), FakeExecutor({"success": True}), FakeModel({}))
+    _keep.router = _NoRouter()
+    _keep.turn_focus = "find"
+    _keep._respond("find the file with e in it")
+    _kc = _keep.last_find_card
+finally:
+    _fm.finder, _fm.search_terms, _fm.check, _fm.read_image, _fm.MAX_CHECKS_PER_TURN = _real
+check("find keeps looking until a file matches instead of stopping to ask",
+      _kc and _kc["type"] == "offer" and _kc["name"] == "notes.txt", f"got: {_kc}")
+
 check("find always uses the small model",
       _fm.small_model().model_name == __import__("config").FIND_MODEL)
 

@@ -12,10 +12,10 @@ and none of this needs a large model's judgement - turning a request
 into search words, reading a photo, and saying whether one file fits.
 
 The search runs in stages (see services/file_finder.py): names, then
-the text inside documents, then images. A turn spends at most
-TURN_SECONDS before reporting how far it got, so a search that has to
-read hundreds of images never looks frozen; "keep looking" picks it up
-where it stopped, and nothing read is read twice.
+the text inside documents, then images. It keeps going until a file
+matches or everything has been checked, without stopping to ask; the
+stage text shows how far it has got, and Stop ends it. What it reads is
+saved as it goes, so nothing read is read twice.
 """
 
 import json
@@ -354,8 +354,17 @@ def snippet(entry: dict, terms) -> str:
 
 def _search_turn(agent, message: str) -> str:
     search = agent.state.find
-    entry, reason = next_match(search)
-    _ff.save_cache()
+
+    # Keeps going until a file matches or everything has been checked,
+    # without stopping to ask "keep looking?". next_match still returns
+    # every TURN_SECONDS or MAX_CHECKS_PER_TURN checks, which is where
+    # what was read gets saved; the user can press Stop at any time
+    # (PROGRESS.set inside it raises Stopped).
+    while True:
+        entry, reason = next_match(search)
+        _ff.save_cache()
+        if entry or search.get("exhausted"):
+            break
 
     if entry:
         search["offered"] = entry["path"]
@@ -499,7 +508,6 @@ _MEANS_OPEN_FILE = re.compile(
 # roll numbers. Dates and plain years are left out.
 _IDENTIFIER = re.compile(r"\b(?=[A-Z0-9/-]*\d)[A-Z0-9][A-Z0-9/-]{5,}\b", re.IGNORECASE)
 
-FIND_ALL_SECONDS = 180
 FIND_ALL_LIMIT = 50
 
 
@@ -565,19 +573,19 @@ def _list_text(search: dict, items: list) -> str:
         text = f"Found {len(items)} matching file{'s' if len(items) != 1 else ''}:\n" + "\n".join(lines)
     if search.get("exhausted"):
         return text + f"\n\nThat's everything in {_where(search)}."
-    return text + "\n\nI haven't checked everything yet. Say keep looking for more, or stop."
+    return text + f"\n\nStopped at {FIND_ALL_LIMIT} matches. Say keep looking for more, or stop."
 
 
 def _find_all_turn(agent, message: str) -> str:
-    """Collect matches until everything is checked or time runs out."""
+    """Collect matches until everything is checked (or FIND_ALL_LIMIT
+    matches are found), without stopping to ask. Stop ends it."""
 
     search = agent.state.find
     items = search.setdefault("items", [])
-    started = time.time()
 
-    while not search["exhausted"] and len(items) < FIND_ALL_LIMIT \
-            and time.time() - started < FIND_ALL_SECONDS:
+    while not search["exhausted"] and len(items) < FIND_ALL_LIMIT:
         entry, reason = next_match(search)
+        _ff.save_cache()
         if entry is not None:
             items.append(_listed(entry, reason, search["terms"]))
 
