@@ -49,5 +49,19 @@ jobs:
       - name: Exercise frontend functions
         run: node tests/check_page_functions.js
 
+      # The failing checks are repeated as an error on the run's summary
+      # page, which can be read without opening the step's log.
       - name: Run deterministic regressions
-        run: python tests/test_regressions.py
+        run: |
+          python tests/test_regressions.py 2>&1 | Tee-Object -Variable output
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $lines = @($output | ForEach-Object { "$_" })
+            $failed = $lines | Select-String -Pattern '^FAIL' -CaseSensitive -Context 0,1 |
+              ForEach-Object { $_.Line; $_.Context.PostContext }
+            $text = (@($failed) + @($lines | Select-Object -Last 25)) -join "`n"
+            if ($text.Length -gt 6000) { $text = $text.Substring(0, 6000) }
+            $text = $text.Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')
+            Write-Output "::error title=Failing checks::$text"
+            exit $code
+          }
