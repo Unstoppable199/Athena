@@ -4899,7 +4899,8 @@ try:
     import numpy as _np
     from services import speech as _sp
     _heard = []
-    _real_tx = _sp.transcribe
+    _real_tx, _real_available = _sp.transcribe, _sp.available
+    _sp.available = lambda: True
     _sp.transcribe = lambda audio: (_heard.append(audio), {"text": "what's the weather in Delhi", "language": "en", "seconds": 1.0})[1]
     try:
         _pcm = (_np.sin(_np.linspace(0, 200, 16000)) * 8000).astype("<i2").tobytes()
@@ -4907,7 +4908,7 @@ try:
         _tx_bad = _rc.post("/transcribe", json={"audio": "not base64!!"}).json()
         _tx_long = _rc.post("/transcribe", json={"audio": _b64.b64encode(bytes(2 * 16000 * 121)).decode()}).json()
     finally:
-        _sp.transcribe = _real_tx
+        _sp.transcribe, _sp.available = _real_tx, _real_available
     check("speech is transcribed on this computer from the page's 16 kHz recording",
           _tx == {"ok": True, "text": "what's the weather in Delhi", "language": "en", "seconds": 1.0}
           and len(_heard) == 1 and len(_heard[0]) == 16000 and abs(float(_heard[0].max())) <= 1.0, f"got: {_tx}")

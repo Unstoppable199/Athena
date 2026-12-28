@@ -6,13 +6,19 @@ platform.
 
 ## Important boundaries
 
-- The web server is unauthenticated. Keep it bound to `127.0.0.1`.
+- The web server is unauthenticated. Keep it bound to `127.0.0.1`. It refuses
+  other addresses unless `ATHENA_ALLOW_NETWORK=1` is set.
 - Conversations are stored locally as unencrypted JSON.
 - Public-research capabilities send queries and fetch pages over the internet.
 - Retrieved pages and documents are untrusted input and may contain prompt
   injection or misleading instructions.
 - Generated Python is executed with the current user's permissions. The timeout
   is not a sandbox and does not prevent filesystem or network access.
+- Generated code that does more than compute waits for approval unless you asked
+  for code to be run. This check reduces accidents and prompt injection; it is
+  not a sandbox.
+- The text Find caches is encrypted with Windows DPAPI. That protects a copied
+  file, not against another program running as the same Windows user.
 - Common secret files such as `.env`, private keys and credential files are
   refused, but this list cannot identify every sensitive file.
 - Local terminal logs may contain paths, model prompts and extracted text.

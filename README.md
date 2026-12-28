@@ -28,6 +28,7 @@ begins on your own computer.
   capability pipeline.
 - **Keep conversations and model inference local** while retaining optional
   web research when current information is required.
+- **Talk to it** and hear the answer, with speech handled on this computer.
 - **Inspect and modify everything** because the project is fully open source.
 
 Athena is particularly useful for students, developers, researchers and anyone
@@ -44,8 +45,14 @@ working with documents they would prefer not to upload to a cloud chatbot.
 - General web research with visible sources
 - Image understanding through a multimodal Ollama model
 - General code generation and Python execution
-- Fast, Balanced and Max response modes
-- Stop, redo, history deletion/undo, token accounting and a live pipeline trace
+- Fast, Balanced and Max response modes, and an experimental Ultra mode
+- Focuses that tell Athena what kind of task a message is
+- Find: searching your folders and images for a file by what is in it
+- Voice questions and spoken answers
+- Approval before running generated code that does more than compute
+- A benchmark that tunes Athena's resource use to the machine
+- Stop, redo, editing the last message, history deletion/undo, export to
+  Markdown or PDF, token accounting and a live pipeline trace
 
 ## How it works
 
@@ -76,6 +83,63 @@ for the complete runtime flow.
 
 Only the models needed by the selected mode are kept resident. Model names can
 be overridden in `.env`.
+
+### Focuses
+
+A mode decides which model answers. A focus says what the message is about, so
+Athena skips the guess and uses only the tools that fit. Pick one beside the
+mode, or start a single message with its command.
+
+| Focus | Command | What it does |
+| --- | --- | --- |
+| General | | Athena decides what each message needs (the default) |
+| Files | `/files` | Read, compare and describe your files |
+| Files: all | `/fileall` | One answer across up to 15 matching files, such as a total of receipts |
+| Code | `/code` | Write and run programs, and show their real output |
+| Web search | `/web` | Current information from the web, with sources |
+| Live data | `/live` | Time, weather, share prices and exchange rates |
+| Writing | `/write` | Writing and conversation, with no lookups |
+| Find a file | `/find` | Offers its best match and asks if it is the one |
+| Find all | `/findall` | Lists every match, or every copy of the open file |
+
+### Find
+
+"Find the file with my fees data" searches Documents, Desktop, Downloads,
+Pictures and OneDrive, or the folders you choose. It looks at file names, then
+the text inside documents, then images, and keeps going until something matches
+or everything has been checked. It shows why a file matched and asks whether it
+is the right one: "no" carries on, "stop" ends the search. Find always uses the
+small model (`gemma3:4b`), whatever mode is selected.
+
+What Find reads is remembered, so a later search does not read it again. On
+Windows that cache is encrypted with your login (DPAPI). On other systems it is
+kept in memory only.
+
+### Voice
+
+The speaker button reads answers aloud using the voices installed on the
+computer. The microphone button records a question and transcribes it with
+[faster-whisper](https://github.com/SYSTRAN/faster-whisper) on the CPU; the text
+appears in the message box for you to check before sending. No audio leaves the
+machine.
+
+Microphone input is optional. To install it, with `.venv` active:
+
+```powershell
+pip install -r requirements-voice.txt
+pip install --no-deps faster-whisper==1.2.1
+```
+
+The Whisper model (about 0.5 GB for `small`) downloads the first time you use
+the microphone.
+
+### Benchmark
+
+**Run benchmark** in the Limits panel finds the lowest CPU threads, GPU layers,
+cores and RAM at which each mode still runs within 5% of full speed, so the rest
+stays free for other programs. Nothing changes until you press **Apply**. It
+takes about 15 minutes for Fast, Balanced and Max, and every run is logged under
+`workspace/benchmark_runs/`.
 
 ### Ultra mode (experimental)
 
@@ -244,6 +308,10 @@ Copy `.env.example` to `.env`. Available settings:
 | `ATHENA_FAST_MODEL` | `qwen3:8b` | Fast text model |
 | `ATHENA_FAST_VISION_MODEL` | `gemma3:4b` | Fast image model |
 | `ATHENA_EMBED_MODEL` | `nomic-embed-text` | Semantic-search embedding model |
+| `ATHENA_FIND_MODEL` | the Fast image model | Model Find uses |
+| `ATHENA_WHISPER_MODEL` | `small` | Speech-to-text model |
+| `ATHENA_WHISPER_DEVICE` | `cpu` | Where speech-to-text runs |
+| `ATHENA_ALLOW_NETWORK` | unset | Set to `1` to listen on an address other than this computer |
 | `ATHENA_MAX_FILE_SIZE` | `10485760` | Maximum readable file size in bytes |
 | `TESSERACT_CMD` | auto-detected | Full OCR executable path |
 | `ATHENA_ULTRA_MODEL_PATH` | unset | First GGUF shard of Ultra mode's writer; Ultra is hidden while unset |
@@ -253,7 +321,8 @@ Copy `.env.example` to `.env`. Available settings:
 | `ATHENA_ULTRA_MORE_ROUNDS` | `2` | Times the writer may send the gatherer back for more |
 
 Keep `ATHENA_HOST=127.0.0.1`. Athena has no authentication and is not designed
-to be exposed to a LAN or the public internet.
+to be exposed to a LAN or the public internet, so it refuses to start on any
+other address unless `ATHENA_ALLOW_NETWORK=1` is set.
 
 ## Privacy and safety boundaries
 
@@ -263,11 +332,17 @@ to be exposed to a LAN or the public internet.
 - Conversations are plain JSON files under `conversations/` by default. They
   are ignored by Git but are not encrypted.
 - Common credentials and private-key files are refused by the filesystem reader.
+- Text read by Find is cached encrypted (Windows) and the meaning-based search
+  index is kept in memory only.
+- Speech is transcribed and read aloud on this computer.
 - Athena's static prompts and architecture are public repository content and may
   be explained by the model. Private conversation state, document text,
   credentials and dynamically assembled evidence remain private runtime data.
 - Generated Python runs in a subprocess with a timeout. **It is not sandboxed**
   and can access files and the network with the current user's permissions.
+  Athena runs it straight away only if you asked for code to be run or it is
+  plain computation; otherwise it shows the code and waits for your approval.
+  Environment variables that look like secrets are not passed to it.
 - Athena is not legal, medical, financial or compliance advice and should not
   be used to make unattended high-stakes decisions.
 
@@ -302,7 +377,8 @@ answer properties rather than exact wording because local model output varies.
 ```text
 core/       routing, planning, orchestration, prompts and web interface
 models/     Ollama model adapter and token accounting
-services/   filesystem, OCR, web, live data, code and conversation services
+services/   filesystem, search, OCR, web, live data, code, speech, benchmark and
+            conversation services
 tests/      deterministic regressions and optional real-model evaluations
 workspace/  generated scripts and semantic index (ignored by Git)
 ```

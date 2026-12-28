@@ -50,6 +50,20 @@ flowchart LR
 - Conversation files include operational state such as the active document and
   pending file choices, so file follow-ups survive a restart.
 
+## Focuses and Find
+
+A focus (`core/focus.py`) skips the router and narrows the planner, or Ultra's
+gatherer, to the tools that fit. It narrows what may be looked up, never what
+counts as evidence. Find (`core/find_mode.py`, `services/file_finder.py`) is its
+own conversation: it works through file names, document text and images with the
+small model, and caches what it reads through `services/secure_store.py`.
+
+## Voice
+
+The page records 16 kHz audio and posts it to `/transcribe`, where
+`services/speech.py` runs faster-whisper on the CPU. Reading aloud uses the
+browser's locally installed voices.
+
 This architecture is single-user. Multiple browser users would share state and
 are outside the supported design.
 
@@ -77,7 +91,9 @@ required. It does not enforce a process-level network-off mode.
 
 ## Code execution
 
-Generated scripts are written under `workspace/` and run in a child Python
+Generated code that does more than compute is shown for approval first
+(`core/code_approval.py`), unless the user asked for code to be run. Generated
+scripts are written under `workspace/` and run in a child Python
 process with captured output and a timeout. This protects responsiveness, not
 the operating system. The subprocess inherits the user's filesystem and network
 permissions and must not be described as sandboxed.

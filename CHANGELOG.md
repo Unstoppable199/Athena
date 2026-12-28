@@ -2,6 +2,27 @@
 
 All notable changes to Athena are documented here.
 
+## Unreleased
+
+### Added
+
+- Ultra mode: a gatherer model collects evidence and a 235B model served by
+  llama.cpp writes the answer
+- Focuses (Files, Files: all, Code, Web search, Live data, Writing, Find, Find
+  all), chosen from a picker or with a slash command
+- Find: searches folders, documents and images, with an encrypted cache of what
+  it has read
+- Voice input with local Whisper, and answers read aloud
+- Editing the last message
+- Resource limits panel and a benchmark that tunes them
+
+### Security
+
+- Generated code that does more than compute needs approval before it runs
+- Listening beyond this computer requires `ATHENA_ALLOW_NETWORK=1`
+- The meaning-based search index is kept in memory only
+- Secrets are removed from the environment of scripts Athena runs
+
 ## 0.1.0-beta - 2026-08-25
 
 Initial public learning-project release.
