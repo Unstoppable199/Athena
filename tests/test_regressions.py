@@ -4930,7 +4930,7 @@ try:
           and "hidden" not in _exp.text, f"got: {_exp.headers} {_exp.text!r}")
 
     _here = Path(__file__).resolve().parent
-    _sug_path = _rc.get("/search-folders/suggest", params={"q": str(_here.parent) + "\co"}).json()["folders"]
+    _sug_path = _rc.get("/search-folders/suggest", params={"q": str(_here.parent) + "\\co"}).json()["folders"]
     _sug_slash = _rc.get("/search-folders/suggest", params={"q": str(_here.parent) + "\\"}).json()["folders"]
     check("+ Folder completes a typed path, and never offers hidden or tool folders",
           any(Path(f).name == "core" for f in _sug_path)

@@ -16,6 +16,7 @@ onnxruntime, which has no 3.15 build yet. Athena never uses that filter
 installed without it - see requirements-voice.txt.
 """
 
+import importlib
 import threading
 
 import numpy as np
@@ -32,7 +33,7 @@ _lock = threading.Lock()
 
 def available() -> bool:
     try:
-        import faster_whisper  # noqa: F401
+        importlib.import_module("faster_whisper")
         return True
     except Exception:
         return False

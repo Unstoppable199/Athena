@@ -23,7 +23,6 @@ Deliberately modest in scope:
   dependency to avoid a loop that takes 20ms is not a good trade.
 """
 
-import json
 import math
 import os
 import time
