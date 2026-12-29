@@ -11,6 +11,8 @@ import sys
 import threading
 from pathlib import Path
 
+from core.code_approval import is_pure_computation
+
 
 # Environment variables that look like credentials. Athena loads .env
 # into its own environment, so without this every script it runs -
@@ -87,8 +89,16 @@ class PythonRunnerService:
             # UnicodeEncodeError, and "25°C ✓" came back as "25Â°C âœ“".
             env = {**child_environment(), "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
 
+            command = [sys.executable, str(file)]
+            # A script that only computes imports nothing from beside
+            # itself, so its folder is left off the import path: a
+            # "statistics.py" put there would otherwise run in place of
+            # the library, without ever being checked.
+            if is_pure_computation(file.read_text(encoding="utf-8", errors="replace")):
+                command.insert(1, "-P")
+
             process = subprocess.Popen(
-                [sys.executable, str(file)],
+                command,
                 # No console to read from: input() fails at once instead of
                 # waiting on Athena's terminal until the timeout.
                 stdin=subprocess.DEVNULL,

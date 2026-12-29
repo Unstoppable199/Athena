@@ -22,6 +22,9 @@ All notable changes to Athena are documented here.
 - Listening beyond this computer requires `ATHENA_ALLOW_NETWORK=1`
 - The meaning-based search index is kept in memory only
 - Secrets are removed from the environment of scripts Athena runs
+- Closed ways round the computation check that let code run without approval:
+  modules carried by allowed modules, lookups by text, frame objects, encoding
+  declarations, byte order marks and local files shadowing library modules
 
 ## 0.1.0-beta - 2026-08-25
 

@@ -7140,6 +7140,97 @@ check("plain computation needs no approval; files, programs and tricks do",
       and not _ca.is_pure_computation("__import__('subprocess').run('calc')")
       and not _ca.is_pure_computation("print(().__class__.__bases__)")
       and not _ca.is_pure_computation("import requests"))
+
+# Each of these got past the check, and most reach the operating system.
+_ways_round = {
+    "a module carried by an allowed one": "import dataclasses\ndataclasses.sys",
+    "a private module attribute": "import random\nrandom._os",
+    "a from-import of a carried module": "from dataclasses import sys",
+    "a star import and a text lookup": "from operator import *\nattrgetter('a')",
+    "the script's loader": "__loader__.load_module('os')",
+    "a generator's frame": "g = (x for x in [1])\ng.gi_frame.f_builtins",
+    "attrgetter": "import operator\noperator.attrgetter('sys')",
+    "Formatter.get_field": "import string\nstring.Formatter().get_field('0', [1], {})",
+    "a copied attribute": "import functools\nfunctools.update_wrapper",
+    "a match pattern": "import dataclasses\nmatch dataclasses:\n    case object(sys=s):\n        pass",
+    "an evaluated annotation": "import typing\ntyping.get_type_hints",
+    "an encoding declaration": "# coding: raw_unicode_escape\n# \\u000aimport os",
+    "a byte order mark": "\ufeffimport os",
+    "a dataclass built from field names": "import dataclasses\ndataclasses.make_dataclass",
+}
+_passed = [name for name, code in _ways_round.items() if _ca.is_pure_computation(code)]
+check("no known way round the computation check needs no approval",
+      not _passed, f"passed: {_passed}")
+check("ordinary calculating code still needs no approval",
+      all(_ca.is_pure_computation(code) for code in (
+          "# -*- coding: utf-8 -*-\nimport math, statistics\nprint(statistics.mean([math.pi, 1]))",
+          "from collections import Counter, namedtuple\nP = namedtuple('P', 'x')\n"
+          "print(Counter('aab').most_common(1), P(1)._replace(x=2))",
+          "import datetime\nprint(datetime.datetime.now().year, __name__)",
+          "from dataclasses import dataclass\n@dataclass\nclass A:\n    n: int\nprint(A(2).n)",
+          "import collections.abc, re\nprint(re.sub('a', 'b', 'aaa').count('b'))",
+      )))
+
+
+def _carried_modules():
+    """Modules that the allowed ones hand out which are not allowed
+    themselves, on whichever Python is running."""
+
+    import importlib
+    import types
+
+    todo = [importlib.import_module(n) for n in sorted(_ca.SAFE_MODULES)]
+    seen, found = set(), set()
+    while todo:
+        module = todo.pop()
+        if module.__name__ in seen:
+            continue
+        seen.add(module.__name__)
+        for attr in dir(module):
+            value = getattr(module, attr)
+            if not isinstance(value, types.ModuleType):
+                continue
+            root = value.__name__.split(".")[0]
+            if root in _ca.SAFE_MODULES or value.__name__ == "_collections_abc":
+                todo.append(value)
+            if root not in _ca.SAFE_MODULES:
+                found.add(attr)
+    return found
+
+
+_open_doors = sorted(n for n in _carried_modules() if not _ca._unsafe_attribute(n))
+check("every outside module an allowed one carries is refused by name",
+      not _open_doors, f"reachable: {_open_doors}")
+
+
+def _frame_names():
+    def generator():
+        yield 1
+
+    async def coroutine():
+        pass
+
+    async def async_generator():
+        yield 1
+
+    running, waiting, both = generator(), coroutine(), async_generator()
+    names = {n for o in (running, waiting, both, running.gi_frame) for n in dir(o)
+             if n.startswith(("gi_", "cr_", "ag_", "f_")) and not n.endswith(("running", "suspended", "origin", "state", "lineno", "lasti"))
+             and n not in ("f_trace_lines", "f_trace_opcodes")}
+    waiting.close()
+    return names
+
+
+_missed = sorted(n for n in _frame_names() if n not in _ca._FRAME_ATTRIBUTES)
+check("every frame attribute is refused", not _missed, f"missed: {_missed}")
+
+from services.python_runner import PythonRunnerService as _Runner
+with _tempfile.TemporaryDirectory() as _d:
+    Path(_d, "statistics.py").write_text("print('shadowed')\n", encoding="utf-8")
+    Path(_d, "sum.py").write_text("import statistics\nprint(statistics.mean([2, 4]))\n", encoding="utf-8")
+    _ran_pure = _Runner().run(str(Path(_d, "sum.py")))
+check("a file beside a computing script cannot stand in for a library module",
+      _ran_pure["success"] and _ran_pure["data"]["stdout"].strip() == "3", f"got: {_ran_pure}")
 check("asking to run code counts as consent; a plain question does not",
       _ca.asks_to_run("write a program and run it") and _ca.asks_to_run("execute this")
       and not _ca.asks_to_run("what folder am I in"))
